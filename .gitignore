@@ -1,0 +1,36 @@
+# Build directories
+/build/
+/cmake-build-*/
+/CMakeCache.txt
+/CMakeFiles/
+/compile_commands.json
+
+# Compiler and linker outputs
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.exp
+*.ilk
+*.pdb
+*.exe
+
+# Keep the distributable binary
+!/dist/
+!/dist/r2p.exe
+!/dist/r2p.exe.sha256
+
+# Generated snapshots
+/repo.md
+/sample-output.md
+
+# IDE / editor
+/.idea/
+/.vs/
+*.suo
+*.user
+
+# OS noise
+.DS_Store
+Thumbs.db

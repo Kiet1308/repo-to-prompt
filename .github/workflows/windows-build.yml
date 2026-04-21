@@ -1,0 +1,77 @@
+name: windows-build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Configure
+        shell: msys2 {0}
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        shell: msys2 {0}
+        run: cmake --build build --config Release
+
+      - name: Prepare distributable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/dist/r2p.exe dist/r2p.exe -Force
+          $stream = [System.IO.File]::OpenRead("dist/r2p.exe")
+          try {
+            $sha256 = [System.Security.Cryptography.SHA256]::Create()
+            try {
+              $hashBytes = $sha256.ComputeHash($stream)
+            }
+            finally {
+              $sha256.Dispose()
+            }
+          }
+          finally {
+            $stream.Dispose()
+          }
+          $hash = ([System.BitConverter]::ToString($hashBytes)).Replace("-", "").ToLower()
+          Set-Content -Path dist/r2p.exe.sha256 -Value "$hash *r2p.exe"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2p-windows-x64
+          path: |
+            dist/r2p.exe
+            dist/r2p.exe.sha256
+
+      - name: Publish GitHub release assets
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/r2p.exe
+            dist/r2p.exe.sha256
