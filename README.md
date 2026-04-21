@@ -183,4 +183,4 @@ Get-Content .\dist\r2p.exe.sha256
 
 - This project targets **Windows only**.
 - The checked-in binary is intended for convenience. Rebuilding from source is recommended when you change compiler flags or upgrade toolchains.
-- No license file is included yet. Add one before redistributing under a specific license.
+- Licensed under the **MIT License**. See `LICENSE`.
