@@ -56,6 +56,7 @@ Show help:
 | `-o`, `--output <file>` | Output Markdown path. Defaults to `<root>\repo.md`. |
 | `--inflight-mb <N>` | Memory budget for buffered in-flight work. |
 | `--stream-large-mb <N>` | Stream files at or above this size instead of buffering them fully. |
+| `--threads <N>` | Override the number of file-processing threads. |
 | `--full-file-list` | Always include the complete file list in the header. |
 | `--no-file-list` | Never include the file list in the header. |
 

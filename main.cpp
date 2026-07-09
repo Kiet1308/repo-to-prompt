@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,9 +27,17 @@
 #include <type_traits>
 #include <vector>
 
-// r2p_ultra_v10.cpp
+// r2p_ultra_v11.cpp
 //
-// v10 practical-max hybrid:
+// v11 syscall-minimal hybrid (on top of the v10 design):
+//  - NT-native enumeration: NtQueryDirectoryFile with 256KB buffers and
+//    FileIdFullDirectoryInformation (sizes + file IDs come with the names)
+//  - Relative opens: every file/subdirectory opens via NtOpenFile with
+//    RootDirectory = its parent's kept-open handle, skipping full path
+//    parsing in the object manager (the dominant kernel cost per file)
+//  - No absolute paths stored at all — less CPU, far less metadata memory
+//  - Output file excluded by file ID instead of path comparison
+//  - Overlapped double-buffered streaming for huge files
 //  - Per-thread metadata arenas
 //  - Batch directory stealing for lower scheduler contention
 //  - Lock-free handoff for ordered writer using atomic::wait/notify
@@ -36,21 +45,20 @@
 //  - Direct-small-file path, buffered-medium path, streamed-large-file path
 //  - Header auto-omits giant file list for large repos
 //  - Collision-safe ext/lang tables
-//  - Correctness first where earlier "zenith" style versions regressed
 
 // ================================================================
 // Constants
 // ================================================================
 
 static constexpr size_t PROBE_BYTES                = 8192;
-static constexpr size_t WORK_CHUNK                 = 8;
+static constexpr size_t WORK_CHUNK                 = 16;
 static constexpr size_t DIR_POP_BATCH              = 16;
 static constexpr size_t DIR_PUSH_BATCH             = 128;
+static constexpr size_t ENUM_BUF_BYTES             = 256 * 1024;
 static constexpr size_t WRITE_BUFFER_LIMIT         = 8 * 1024 * 1024;
 static constexpr size_t SMALL_WRITE_COALESCE_LIMIT = 64 * 1024;
 static constexpr size_t STREAM_IO_CHUNK            = 4 * 1024 * 1024;
 static constexpr size_t DEFAULT_STREAM_LARGE_MB    = 8;
-static constexpr size_t VM_ALLOC_THRESHOLD         = 1 * 1024 * 1024;
 static constexpr int    HOT_SPIN_LIMIT             = 64;
 static constexpr char   FENCE[]                    = "~~~~~~~~~~~~~~~~";
 static constexpr size_t FENCE_LEN                  = sizeof(FENCE) - 1;
@@ -155,6 +163,153 @@ static void ascii_lower_inplace(char* s, size_t len) {
     }
 }
 
+static bool ascii_ieq(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca |= 0x20;
+        if (cb >= 'A' && cb <= 'Z') cb |= 0x20;
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+// ================================================================
+// NT native API (ntdll) — used for enumeration and relative opens.
+// Relative opens (RootDirectory != null) skip full path parsing in
+// the object manager, which dominates kernel time for small files.
+// ================================================================
+
+extern "C" {
+typedef LONG NTSTATUS;
+
+typedef struct NT_UNICODE_STRING_ {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR  Buffer;
+} NT_UNICODE_STRING;
+
+typedef struct NT_OBJECT_ATTRIBUTES_ {
+    ULONG              Length;
+    HANDLE             RootDirectory;
+    NT_UNICODE_STRING* ObjectName;
+    ULONG              Attributes;
+    PVOID              SecurityDescriptor;
+    PVOID              SecurityQualityOfService;
+} NT_OBJECT_ATTRIBUTES;
+
+typedef struct NT_IO_STATUS_BLOCK_ {
+    union {
+        NTSTATUS Status;
+        PVOID    Pointer;
+    } u;
+    ULONG_PTR Information;
+} NT_IO_STATUS_BLOCK;
+
+typedef VOID(NTAPI* NT_PIO_APC_ROUTINE)(PVOID, NT_IO_STATUS_BLOCK*, ULONG);
+
+NTSTATUS NTAPI NtOpenFile(PHANDLE FileHandle,
+                          ACCESS_MASK DesiredAccess,
+                          NT_OBJECT_ATTRIBUTES* ObjectAttributes,
+                          NT_IO_STATUS_BLOCK* IoStatusBlock,
+                          ULONG ShareAccess,
+                          ULONG OpenOptions);
+
+NTSTATUS NTAPI NtQueryDirectoryFile(HANDLE FileHandle,
+                                    HANDLE Event,
+                                    NT_PIO_APC_ROUTINE ApcRoutine,
+                                    PVOID ApcContext,
+                                    NT_IO_STATUS_BLOCK* IoStatusBlock,
+                                    PVOID FileInformation,
+                                    ULONG Length,
+                                    int FileInformationClass,
+                                    BOOLEAN ReturnSingleEntry,
+                                    NT_UNICODE_STRING* FileName,
+                                    BOOLEAN RestartScan);
+}
+
+#if defined(_MSC_VER)
+#pragma comment(lib, "ntdll.lib")
+#endif
+
+static constexpr NTSTATUS NT_STATUS_NO_MORE_FILES     = static_cast<NTSTATUS>(0x80000006L);
+static constexpr NTSTATUS NT_STATUS_INVALID_INFO      = static_cast<NTSTATUS>(0xC0000003L);
+static constexpr NTSTATUS NT_STATUS_INVALID_PARAMETER = static_cast<NTSTATUS>(0xC000000DL);
+static constexpr NTSTATUS NT_STATUS_NOT_SUPPORTED     = static_cast<NTSTATUS>(0xC00000BBL);
+
+static constexpr ULONG NT_FILE_DIRECTORY_FILE         = 0x00000001;
+static constexpr ULONG NT_FILE_SEQUENTIAL_ONLY        = 0x00000004;
+static constexpr ULONG NT_FILE_SYNCHRONOUS_IO_NONALRT = 0x00000020;
+static constexpr ULONG NT_FILE_NON_DIRECTORY_FILE     = 0x00000040;
+static constexpr ULONG NT_OBJ_CASE_INSENSITIVE        = 0x00000040;
+
+static constexpr int NT_FileDirectoryInformation       = 1;
+static constexpr int NT_FileIdFullDirectoryInformation = 38;
+
+static bool nt_success(NTSTATUS s) { return s >= 0; }
+
+// FileIdFullDirectoryInformation layout (FileId at offset 72, name at 80).
+struct NtFileIdFullDirInfo {
+    ULONG         NextEntryOffset;
+    ULONG         FileIndex;
+    LARGE_INTEGER CreationTime;
+    LARGE_INTEGER LastAccessTime;
+    LARGE_INTEGER LastWriteTime;
+    LARGE_INTEGER ChangeTime;
+    LARGE_INTEGER EndOfFile;
+    LARGE_INTEGER AllocationSize;
+    ULONG         FileAttributes;
+    ULONG         FileNameLength;
+    ULONG         EaSize;
+    LARGE_INTEGER FileId;
+    WCHAR         FileName[1];
+};
+static_assert(offsetof(NtFileIdFullDirInfo, FileId) == 72, "NtFileIdFullDirInfo layout");
+static_assert(offsetof(NtFileIdFullDirInfo, FileName) == 80, "NtFileIdFullDirInfo layout");
+
+// FileDirectoryInformation shares the prefix through FileNameLength; its
+// name starts right after (offset 64). Used as fallback when the volume
+// does not support file IDs in directory enumeration.
+static constexpr size_t NT_DIR_INFO_BASIC_NAME_OFFSET = 64;
+
+// True while enumerating with FileIdFullDirectoryInformation.
+static std::atomic<bool> g_enum_use_ids{true};
+
+static HANDLE nt_open_rel(HANDLE parent, const wchar_t* name, size_t name_wchars,
+                          ACCESS_MASK access, ULONG options) {
+    NT_UNICODE_STRING us;
+    us.Length        = static_cast<USHORT>(name_wchars * sizeof(wchar_t));
+    us.MaximumLength = us.Length;
+    us.Buffer        = const_cast<PWSTR>(name);
+
+    NT_OBJECT_ATTRIBUTES oa;
+    oa.Length                   = sizeof(oa);
+    oa.RootDirectory            = parent;
+    oa.ObjectName               = &us;
+    oa.Attributes               = NT_OBJ_CASE_INSENSITIVE;
+    oa.SecurityDescriptor       = nullptr;
+    oa.SecurityQualityOfService = nullptr;
+
+    NT_IO_STATUS_BLOCK iosb;
+    HANDLE h = nullptr;
+    NTSTATUS st = NtOpenFile(&h, access, &oa, &iosb,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             options);
+    return nt_success(st) ? h : INVALID_HANDLE_VALUE;
+}
+
+static HANDLE nt_open_file_for_read(HANDLE parent, const wchar_t* name, size_t name_wchars, bool async) {
+    ULONG options = NT_FILE_NON_DIRECTORY_FILE | NT_FILE_SEQUENTIAL_ONLY;
+    if (!async) options |= NT_FILE_SYNCHRONOUS_IO_NONALRT;
+    return nt_open_rel(parent, name, name_wchars, FILE_READ_DATA | SYNCHRONIZE, options);
+}
+
+static HANDLE nt_open_dir_for_list(HANDLE parent, const wchar_t* name, size_t name_wchars) {
+    return nt_open_rel(parent, name, name_wchars,
+                       FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                       NT_FILE_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALRT);
+}
+
 // ================================================================
 // Native sync
 // ================================================================
@@ -207,21 +362,92 @@ enum AllocKind : uint8_t {
     ALLOC_VM   = 2
 };
 
+// ================================================================
+// Recycling cache for large payload blocks.
+//
+// Payloads >= 64KB used to be VirtualAlloc'd per file and released by
+// the writer right after writing — every medium/large file paid page
+// zeroing plus soft faults twice (worker fill + writer copy). Blocks
+// are pow2-classed and recycled through a small locked freelist, so
+// steady state runs on a handful of warm buffers.
+// ================================================================
+
+static constexpr size_t BIGCACHE_MIN       = 64 * 1024;        // below: private LFH heap
+static constexpr int    BIGCACHE_NCLASS    = 9;                // 64KB << 0..8  (up to 16MB)
+static constexpr size_t BIGCACHE_MAX_BYTES = 16 * 1024 * 1024;
+
+static int bigcache_class(size_t n) {
+    // smallest k with (BIGCACHE_MIN << k) >= n, or -1 if too large
+    for (int k = 0; k < BIGCACHE_NCLASS; ++k)
+        if ((BIGCACHE_MIN << k) >= n) return k;
+    return -1;
+}
+
+class BigCache {
+    SRWLOCK locks_[BIGCACHE_NCLASS];
+    std::vector<void*> blocks_[BIGCACHE_NCLASS];
+    std::atomic<size_t> cached_bytes_{0};
+
+public:
+    BigCache() {
+        for (auto& l : locks_) l = SRWLOCK_INIT;
+    }
+
+    char* acquire(int k) {
+        void* p = nullptr;
+        AcquireSRWLockExclusive(&locks_[k]);
+        if (!blocks_[k].empty()) {
+            p = blocks_[k].back();
+            blocks_[k].pop_back();
+        }
+        ReleaseSRWLockExclusive(&locks_[k]);
+        if (p) {
+            cached_bytes_.fetch_sub(BIGCACHE_MIN << k, std::memory_order_relaxed);
+            return static_cast<char*>(p);
+        }
+        p = VirtualAlloc(nullptr, BIGCACHE_MIN << k, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!p) std::abort();
+        return static_cast<char*>(p);
+    }
+
+    void release(int k, void* p) {
+        size_t sz = BIGCACHE_MIN << k;
+        if (cached_bytes_.load(std::memory_order_relaxed) + sz > BIGCACHE_MAX_BYTES) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            return;
+        }
+        cached_bytes_.fetch_add(sz, std::memory_order_relaxed);
+        AcquireSRWLockExclusive(&locks_[k]);
+        blocks_[k].push_back(p);
+        ReleaseSRWLockExclusive(&locks_[k]);
+    }
+};
+
+static BigCache g_bigcache;
+
 static char* payload_alloc_or_abort(HANDLE heap, size_t n, AllocKind& kind) {
-    if (n >= VM_ALLOC_THRESHOLD) {
+    if (n >= BIGCACHE_MIN) {
+        kind = ALLOC_VM;
+        int k = bigcache_class(n);
+        if (k >= 0) return g_bigcache.acquire(k);
         void* p = VirtualAlloc(nullptr, align_up_size(n, 64 * 1024), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!p) std::abort();
-        kind = ALLOC_VM;
         return static_cast<char*>(p);
     }
     kind = ALLOC_HEAP;
     return heap_alloc_or_abort(heap, n);
 }
 
-static void payload_free(HANDLE heap, void* p, AllocKind kind) {
+// n must be the size originally requested from payload_alloc_or_abort.
+static void payload_free(HANDLE heap, void* p, AllocKind kind, size_t n) {
     if (!p) return;
-    if (kind == ALLOC_VM) VirtualFree(p, 0, MEM_RELEASE);
-    else if (kind == ALLOC_HEAP) heap_free(heap, p);
+    if (kind == ALLOC_VM) {
+        int k = (n >= BIGCACHE_MIN) ? bigcache_class(n) : -1;
+        if (k >= 0) g_bigcache.release(k, p);
+        else        VirtualFree(p, 0, MEM_RELEASE);
+    } else if (kind == ALLOC_HEAP) {
+        heap_free(heap, p);
+    }
 }
 
 // ================================================================
@@ -576,18 +802,19 @@ static bool has_null_byte(const char* buf, size_t len) {
 // ================================================================
 
 struct FileEntry {
-    const char*    rel_path = nullptr;
-    const wchar_t* abs_path = nullptr;
+    const char*    rel_path = nullptr; // UTF-8, arena-owned
+    const wchar_t* name = nullptr;     // filename only, arena-owned, null-terminated
+    HANDLE         parent = nullptr;   // open directory handle (owned by the run)
     uint64_t       size = 0;
     uint32_t       rel_len = 0;
+    uint16_t       name_len = 0;       // wchars, excluding terminator
     bool           known_binary = false;
 };
 
 struct DirTask {
-    const wchar_t* abs = nullptr;
-    const char*    rel = nullptr;
-    size_t         abs_len = 0;
-    size_t         rel_len = 0;
+    HANDLE      handle = nullptr;      // open dir handle (FILE_LIST_DIRECTORY)
+    const char* rel = nullptr;
+    size_t      rel_len = 0;
 };
 
 static_assert(std::is_trivially_copyable<FileEntry>::value, "FileEntry must be trivially copyable");
@@ -639,8 +866,8 @@ struct DirQueue {
     size_t outstanding = 0;
     bool done = false;
 
-    void push_root(const wchar_t* abs_p, const char* rel_p, size_t abs_l, size_t rel_l) {
-        dirs.push_back({ abs_p, rel_p, abs_l, rel_l });
+    void push_root(HANDLE h, const char* rel_p, size_t rel_l) {
+        dirs.push_back({ h, rel_p, rel_l });
         outstanding = 1;
     }
 
@@ -701,30 +928,48 @@ enum FileListMode : int {
 // Memory budget / slots / scratch
 // ================================================================
 
+// Byte budget for in-flight payloads.
+//
+// A worker whose file is at the head of the write order may always
+// proceed regardless of the budget — the ordered writer can only free
+// memory by consuming the head slot, so blocking the head worker on
+// budget held by out-of-order slots would deadlock the pipeline.
+// Waiters sleep on a version counter bumped by both releases and
+// head-of-line advances (the writer pokes after each drained run).
 class alignas(64) MemoryBudget {
     std::atomic<size_t> used_{0};
+    std::atomic<uint32_t> version_{0};
     size_t limit_ = 0;
+
+    void bump() {
+        version_.fetch_add(1, std::memory_order_release);
+        version_.notify_all();
+    }
 
 public:
     explicit MemoryBudget(size_t bytes) : limit_(bytes) {}
 
-    void acquire(size_t n) {
-        size_t cur = used_.load(std::memory_order_relaxed);
+    void acquire(size_t n, size_t idx, const std::atomic<size_t>& head) {
         for (;;) {
-            if (cur + n <= limit_ || (cur == 0 && n > limit_)) {
+            uint32_t v = version_.load(std::memory_order_acquire);
+            size_t cur = used_.load(std::memory_order_relaxed);
+            bool bypass = head.load(std::memory_order_acquire) == idx;
+            if (cur + n <= limit_ || bypass || (cur == 0 && n > limit_)) {
                 if (used_.compare_exchange_weak(cur, cur + n, std::memory_order_acq_rel, std::memory_order_relaxed))
                     return;
                 continue;
             }
-            used_.wait(cur, std::memory_order_relaxed);
-            cur = used_.load(std::memory_order_relaxed);
+            version_.wait(v, std::memory_order_relaxed);
         }
     }
 
     void release(size_t n) {
         used_.fetch_sub(n, std::memory_order_acq_rel);
-        used_.notify_all();
+        bump();
     }
+
+    // Wake budget waiters so they can re-check head-of-line bypass.
+    void poke() { bump(); }
 };
 
 enum SlotKind : uint8_t {
@@ -950,7 +1195,9 @@ static void process_file(const FileEntry& fe,
                          ResultSlot& slot,
                          MemoryBudget& budget,
                          HANDLE heap,
-                         size_t stream_large_threshold_bytes) {
+                         size_t stream_large_threshold_bytes,
+                         size_t file_idx,
+                         const std::atomic<size_t>& head) {
     if (fe.known_binary) {
         build_binary_skip(slot, heap, fe);
         return;
@@ -961,7 +1208,7 @@ static void process_file(const FileEntry& fe,
 
     if (fe.size == 0) {
         size_t total = 9 + fe.rel_len + 2 + FENCE_LEN + lang_len + 1 + FENCE_LEN + 2;
-        budget.acquire(total);
+        budget.acquire(total, file_idx, head);
         AllocKind ak = ALLOC_HEAP;
         char* out = payload_alloc_or_abort(heap, total, ak);
 
@@ -973,14 +1220,7 @@ static void process_file(const FileEntry& fe,
         return;
     }
 
-    HANDLE h = CreateFileW(
-        fe.abs_path,
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-        nullptr);
+    HANDLE h = nt_open_file_for_read(fe.parent, fe.name, fe.name_len, false);
 
     if (h == INVALID_HANDLE_VALUE) {
         build_small_message(slot, heap, fe.rel_path, fe.rel_len, "_Unable to read file._\n\n");
@@ -993,13 +1233,13 @@ static void process_file(const FileEntry& fe,
     size_t total      = header_len + open_len + static_cast<size_t>(fe.size) + close_len;
 
     if (fe.size <= PROBE_BYTES) {
-        budget.acquire(total);
+        budget.acquire(total, file_idx, head);
         AllocKind ak = ALLOC_HEAP;
         char* out = payload_alloc_or_abort(heap, total, ak);
 
         size_t pos = append_file_prefix(out, fe, lang);
         if (!read_exact(h, out + pos, static_cast<size_t>(fe.size))) {
-            payload_free(heap, out, ak);
+            payload_free(heap, out, ak, total);
             budget.release(total);
             CloseHandle(h);
             build_small_message(slot, heap, fe.rel_path, fe.rel_len, "_Unable to read file._\n\n");
@@ -1007,7 +1247,7 @@ static void process_file(const FileEntry& fe,
         }
 
         if (has_null_byte(out + pos, static_cast<size_t>(fe.size))) {
-            payload_free(heap, out, ak);
+            payload_free(heap, out, ak, total);
             budget.release(total);
             CloseHandle(h);
             build_binary_skip(slot, heap, fe);
@@ -1044,7 +1284,7 @@ static void process_file(const FileEntry& fe,
         return;
     }
 
-    budget.acquire(total);
+    budget.acquire(total, file_idx, head);
     AllocKind ak = ALLOC_HEAP;
     char* out = payload_alloc_or_abort(heap, total, ak);
 
@@ -1054,7 +1294,7 @@ static void process_file(const FileEntry& fe,
     size_t remaining = static_cast<size_t>(fe.size) - PROBE_BYTES;
     if (remaining > 0) {
         if (!read_exact(h, out + pos, remaining)) {
-            payload_free(heap, out, ak);
+            payload_free(heap, out, ak, total);
             budget.release(total);
             CloseHandle(h);
             build_small_message(slot, heap, fe.rel_path, fe.rel_len, "_Unable to read file._\n\n");
@@ -1076,7 +1316,9 @@ static void process_file(const FileEntry& fe,
 // Writer helper for streaming large files
 // ================================================================
 
-static bool write_streamed_file(HANDLE hOut, const FileEntry& fe, char* io_buf, size_t io_cap) {
+static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
+                                char* buf_a, char* buf_b, size_t io_cap,
+                                HANDLE ev_a, HANDLE ev_b) {
     const char* lang = detect_lang_from_path(fe.rel_path, fe.rel_len);
 
     if (!write_all(hOut, "## File: ", 9)) return false;
@@ -1086,14 +1328,9 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe, char* io_buf, 
     if (!write_all(hOut, lang, std::strlen(lang))) return false;
     if (!write_all(hOut, "\n", 1)) return false;
 
-    HANDLE h = CreateFileW(
-        fe.abs_path,
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-        nullptr);
+    // Async handle: double-buffered overlapped reads hide read latency
+    // behind output writes.
+    HANDLE h = nt_open_file_for_read(fe.parent, fe.name, fe.name_len, true);
 
     if (h == INVALID_HANDLE_VALUE) {
         static constexpr char unreadable[] = "_Unable to read file._\n";
@@ -1103,28 +1340,73 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe, char* io_buf, 
         return true;
     }
 
-    uint64_t remaining = fe.size;
     bool wrote_any = false;
     char last = '\n';
     bool failed = false;
+    bool out_error = false;
 
-    while (remaining > 0) {
-        DWORD want = static_cast<DWORD>(std::min<uint64_t>(remaining, io_cap));
+    char* bufs[2] = { buf_a, buf_b };
+    OVERLAPPED ovs[2]{};
+    ovs[0].hEvent = ev_a;
+    ovs[1].hEvent = ev_b;
+    DWORD inflight[2] = { 0, 0 };
+
+    uint64_t write_left = fe.size;
+    uint64_t issue_off = 0;
+    int cur = 0;
+
+    auto issue = [&](int idx) -> bool {
+        DWORD want = static_cast<DWORD>(std::min<uint64_t>(fe.size - issue_off, io_cap));
+        if (want == 0) return true;
+        OVERLAPPED& o = ovs[idx];
+        o.Internal = 0;
+        o.InternalHigh = 0;
+        o.Offset = static_cast<DWORD>(issue_off);
+        o.OffsetHigh = static_cast<DWORD>(issue_off >> 32);
+        if (!ReadFile(h, bufs[idx], want, nullptr, &o) && GetLastError() != ERROR_IO_PENDING)
+            return false;
+        inflight[idx] = want;
+        issue_off += want;
+        return true;
+    };
+
+    if (!issue(cur)) failed = true;
+
+    while (!failed && write_left > 0 && inflight[cur] > 0) {
         DWORD got = 0;
-        if (!ReadFile(h, io_buf, want, &got, nullptr) || got == 0) {
+        BOOL ok = GetOverlappedResult(h, &ovs[cur], &got, TRUE);
+        inflight[cur] = 0;
+        if (!ok || got == 0) {
             failed = true;
             break;
         }
-        if (!write_all(hOut, io_buf, got)) {
-            CloseHandle(h);
-            return false;
+
+        issue(cur ^ 1); // overlap the next read with this write
+
+        if (!write_all(hOut, bufs[cur], got)) {
+            out_error = true;
+            break;
         }
         wrote_any = true;
-        last = io_buf[got - 1];
-        remaining -= got;
+        last = bufs[cur][got - 1];
+        write_left -= got;
+        cur ^= 1;
     }
 
+    // Drain in-flight I/O before the stack OVERLAPPEDs go out of scope.
+    if (inflight[0] || inflight[1]) {
+        CancelIoEx(h, nullptr);
+        for (int i = 0; i < 2; ++i) {
+            if (inflight[i]) {
+                DWORD tmp = 0;
+                GetOverlappedResult(h, &ovs[i], &tmp, TRUE);
+            }
+        }
+    }
     CloseHandle(h);
+
+    if (out_error) return false;
+    if (write_left > 0) failed = true;
 
     if (!wrote_any || last != '\n') {
         if (!write_all(hOut, "\n", 1)) return false;
@@ -1145,39 +1427,45 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe, char* io_buf, 
 // ================================================================
 
 static size_t compute_default_inflight_mb() {
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    if (!GlobalMemoryStatusEx(&ms))
-        return 256;
-
-    uint64_t mb = ms.ullTotalPhys / (1024ull * 1024ull);
-    mb /= 4;
-    if (mb < 256) mb = 256;
-    if (mb > 2048) mb = 2048;
-    return static_cast<size_t>(mb);
+    // 128MB measured as fast as multi-GB budgets (the ordered writer
+    // drains far faster than workers produce, so the budget only
+    // smooths bursts), while bounding peak working set. Head-of-line
+    // bypass in MemoryBudget makes a small budget safe even for files
+    // larger than the whole budget.
+    return 128;
 }
 
 // ================================================================
 // Main
 // ================================================================
 
+static double qpc_ms(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER f) {
+    return (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart;
+}
+
 int wmain(int argc, wchar_t* argv[]) {
     init_tables();
+
+    const bool profile = GetEnvironmentVariableW(L"R2P_PROFILE", nullptr, 0) != 0;
+    LARGE_INTEGER pf, p0, p1, p2, p3;
+    QueryPerformanceFrequency(&pf);
+    QueryPerformanceCounter(&p0);
 
     std::wstring root_w = L".";
     std::wstring output_w;
     size_t inflight_limit_mb = compute_default_inflight_mb();
     size_t stream_large_mb = DEFAULT_STREAM_LARGE_MB;
     FileListMode file_list_mode = FILE_LIST_AUTO;
+    unsigned threads_override = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
         if (arg == L"-h" || arg == L"--help") {
             std::printf(
-                "r2p v10\n"
+                "r2p v11\n"
                 "Usage: r2p [-r <root>] [-o <output.md>] [--inflight-mb <N>] [--stream-large-mb <N>]\n"
-                "           [--full-file-list | --no-file-list]\n"
-                "Defaults: inflight=%zuMB, stream-large=%zuMB, file-list=auto\n",
+                "           [--threads <N>] [--full-file-list | --no-file-list]\n"
+                "Defaults: inflight=%zuMB, stream-large=%zuMB, threads=auto, file-list=auto\n",
                 inflight_limit_mb, stream_large_mb);
             return 0;
         } else if ((arg == L"-r" || arg == L"--root") && i + 1 < argc) {
@@ -1194,6 +1482,8 @@ int wmain(int argc, wchar_t* argv[]) {
             file_list_mode = FILE_LIST_FULL;
         } else if (arg == L"--no-file-list") {
             file_list_mode = FILE_LIST_NONE;
+        } else if (arg == L"--threads" && i + 1 < argc) {
+            threads_override = static_cast<unsigned>(std::wcstoul(argv[++i], nullptr, 10));
         }
     }
 
@@ -1219,8 +1509,69 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     const unsigned hw_threads   = std::max(1u, std::thread::hardware_concurrency());
-    const unsigned enum_threads = std::max(2u, std::min(hw_threads, 8u));
-    const unsigned proc_threads = std::max(1u, std::min(hw_threads * 2u, 24u));
+    const unsigned enum_threads = std::max(2u, std::min(hw_threads, 16u));
+    const unsigned proc_threads = threads_override
+        ? threads_override
+        : std::max(1u, std::min(hw_threads * 2u, 32u));
+
+    // Output is created before enumeration so it can be excluded by file
+    // ID (exact, case/rename-proof) instead of path comparison.
+    HANDLE hOut = CreateFileW(
+        output_abs.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    if (hOut == INVALID_HANDLE_VALUE) {
+        std::fputs("Error: cannot create output file.\n", stderr);
+        return 1;
+    }
+
+    HANDLE root_dir = CreateFileW(
+        root_abs.c_str(),
+        FILE_LIST_DIRECTORY | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+
+    if (root_dir == INVALID_HANDLE_VALUE) {
+        std::fputs("Error: cannot open root directory.\n", stderr);
+        CloseHandle(hOut);
+        return 1;
+    }
+
+    uint64_t exclude_id = 0; // 0 = inactive
+    {
+        BY_HANDLE_FILE_INFORMATION oi{}, ri{};
+        if (GetFileInformationByHandle(hOut, &oi) &&
+            GetFileInformationByHandle(root_dir, &ri) &&
+            oi.dwVolumeSerialNumber == ri.dwVolumeSerialNumber) {
+            exclude_id = (static_cast<uint64_t>(oi.nFileIndexHigh) << 32) | oi.nFileIndexLow;
+        }
+    }
+
+    // Fallback exclusion by relative path (ASCII case-insensitive) for
+    // volumes that do not report file IDs during enumeration.
+    std::string out_rel_lower;
+    {
+        size_t root_len = root_abs.size();
+        bool root_has_sep = root_len > 0 &&
+                            (root_abs[root_len - 1] == L'\\' || root_abs[root_len - 1] == L'/');
+        size_t rel_start = root_len + (root_has_sep ? 0 : 1);
+        if (output_abs.size() > rel_start &&
+            _wcsnicmp(output_abs.c_str(), root_abs.c_str(), root_len) == 0 &&
+            (root_has_sep || output_abs[root_len] == L'\\' || output_abs[root_len] == L'/')) {
+            out_rel_lower = wstring_to_utf8(output_abs.c_str() + rel_start,
+                                            output_abs.size() - rel_start);
+            normalize_slashes(out_rel_lower);
+            ascii_lower_inplace(out_rel_lower.data(), out_rel_lower.size());
+        }
+    }
 
     // Phase 1: enumerate with per-thread file vectors
     DirQueue dir_queue;
@@ -1228,13 +1579,9 @@ int wmain(int argc, wchar_t* argv[]) {
     for (auto& v : thread_files) v.reserve(16384);
 
     auto root_arena = std::make_unique<Arena>();
-    wchar_t* root_abs_p = root_arena->alloc_wchar(root_abs.size() + 1);
-    std::memcpy(root_abs_p, root_abs.c_str(), root_abs.size() * sizeof(wchar_t));
-    root_abs_p[root_abs.size()] = L'\0';
-
     char* root_rel_p = root_arena->alloc_char(1);
     root_rel_p[0] = '\0';
-    dir_queue.push_root(root_abs_p, root_rel_p, root_abs.size(), 0);
+    dir_queue.push_root(root_dir, root_rel_p, 0);
     g_arenas.push_back(std::move(root_arena));
 
     {
@@ -1250,108 +1597,128 @@ int wmain(int argc, wchar_t* argv[]) {
                 work_batch.reserve(DIR_POP_BATCH);
                 local_dirs.reserve(DIR_PUSH_BATCH);
 
+                char* enum_buf = static_cast<char*>(
+                    VirtualAlloc(nullptr, ENUM_BUF_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                if (!enum_buf) std::abort();
+
+                wchar_t name_buf[512];
+
                 for (;;) {
                     work_batch.clear();
                     if (!dir_queue.pop_batch(work_batch, DIR_POP_BATCH))
                         break;
 
                     for (const DirTask& task : work_batch) {
-                        size_t pattern_len = task.abs_len + 2;
-                        wchar_t* pattern = arena->alloc_wchar(pattern_len + 1);
-                        std::memcpy(pattern, task.abs, task.abs_len * sizeof(wchar_t));
-                        pattern[task.abs_len] = L'\\';
-                        pattern[task.abs_len + 1] = L'*';
-                        pattern[pattern_len] = L'\0';
+                        bool first_query = true;
 
-                        WIN32_FIND_DATAW fd;
-                        HANDLE hFind = FindFirstFileExW(
-                            pattern,
-                            FindExInfoBasic,
-                            &fd,
-                            FindExSearchNameMatch,
-                            nullptr,
-                            FIND_FIRST_EX_LARGE_FETCH);
+                        for (;;) {
+                            bool use_ids = g_enum_use_ids.load(std::memory_order_relaxed);
+                            NT_IO_STATUS_BLOCK iosb;
+                            NTSTATUS st = NtQueryDirectoryFile(
+                                task.handle, nullptr, nullptr, nullptr, &iosb,
+                                enum_buf, static_cast<ULONG>(ENUM_BUF_BYTES),
+                                use_ids ? NT_FileIdFullDirectoryInformation
+                                        : NT_FileDirectoryInformation,
+                                FALSE, nullptr, FALSE);
 
-                        if (hFind != INVALID_HANDLE_VALUE) {
-                            do {
-                                if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-                                    continue;
-
-                                size_t name_w_len = std::wcslen(fd.cFileName);
-
-                                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                                    if (should_skip_dir_name(fd.cFileName))
-                                        continue;
-
-                                    size_t sub_abs_len = task.abs_len + 1 + name_w_len;
-                                    wchar_t* sub_abs = arena->alloc_wchar(sub_abs_len + 1);
-                                    std::memcpy(sub_abs, task.abs, task.abs_len * sizeof(wchar_t));
-                                    sub_abs[task.abs_len] = L'\\';
-                                    std::memcpy(sub_abs + task.abs_len + 1, fd.cFileName, name_w_len * sizeof(wchar_t));
-                                    sub_abs[sub_abs_len] = L'\0';
-
-                                    char name_u8[2048];
-                                    size_t name_u8_len = 0;
-                                    if (!wstr_to_utf8_fast(fd.cFileName, name_w_len, name_u8, sizeof(name_u8) - 1, name_u8_len))
-                                        continue;
-                                    name_u8[name_u8_len] = '\0';
-
-                                    size_t sub_rel_len = task.rel_len ? (task.rel_len + 1 + name_u8_len) : name_u8_len;
-                                    char* sub_rel = arena->alloc_char(sub_rel_len + 1);
-                                    if (task.rel_len) {
-                                        std::memcpy(sub_rel, task.rel, task.rel_len);
-                                        sub_rel[task.rel_len] = '/';
-                                        std::memcpy(sub_rel + task.rel_len + 1, name_u8, name_u8_len);
-                                    } else {
-                                        std::memcpy(sub_rel, name_u8, name_u8_len);
-                                    }
-                                    sub_rel[sub_rel_len] = '\0';
-
-                                    local_dirs.push_back({ sub_abs, sub_rel, sub_abs_len, sub_rel_len });
-                                    if (local_dirs.size() >= DIR_PUSH_BATCH)
-                                        dir_queue.push_batch(local_dirs);
-
-                                } else {
-                                    size_t sub_abs_len = task.abs_len + 1 + name_w_len;
-                                    wchar_t* sub_abs = arena->alloc_wchar(sub_abs_len + 1);
-                                    std::memcpy(sub_abs, task.abs, task.abs_len * sizeof(wchar_t));
-                                    sub_abs[task.abs_len] = L'\\';
-                                    std::memcpy(sub_abs + task.abs_len + 1, fd.cFileName, name_w_len * sizeof(wchar_t));
-                                    sub_abs[sub_abs_len] = L'\0';
-
-                                    if (sub_abs_len == output_abs.size() &&
-                                        _wcsicmp(sub_abs, output_abs.c_str()) == 0) {
-                                        continue;
-                                    }
-
-                                    char name_u8[2048];
-                                    size_t name_u8_len = 0;
-                                    if (!wstr_to_utf8_fast(fd.cFileName, name_w_len, name_u8, sizeof(name_u8) - 1, name_u8_len))
-                                        continue;
-                                    name_u8[name_u8_len] = '\0';
-
-                                    size_t sub_rel_len = task.rel_len ? (task.rel_len + 1 + name_u8_len) : name_u8_len;
-                                    char* sub_rel = arena->alloc_char(sub_rel_len + 1);
-                                    if (task.rel_len) {
-                                        std::memcpy(sub_rel, task.rel, task.rel_len);
-                                        sub_rel[task.rel_len] = '/';
-                                        std::memcpy(sub_rel + task.rel_len + 1, name_u8, name_u8_len);
-                                    } else {
-                                        std::memcpy(sub_rel, name_u8, name_u8_len);
-                                    }
-                                    sub_rel[sub_rel_len] = '\0';
-
-                                    local_files.push_back({
-                                        sub_rel,
-                                        sub_abs,
-                                        (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow,
-                                        static_cast<uint32_t>(sub_rel_len),
-                                        is_known_binary(fd.cFileName)
-                                    });
+                            if (!nt_success(st)) {
+                                if (first_query && use_ids &&
+                                    (st == NT_STATUS_INVALID_INFO ||
+                                     st == NT_STATUS_INVALID_PARAMETER ||
+                                     st == NT_STATUS_NOT_SUPPORTED)) {
+                                    g_enum_use_ids.store(false, std::memory_order_relaxed);
+                                    continue; // retry with the basic info class
                                 }
-                            } while (FindNextFileW(hFind, &fd));
+                                break; // NT_STATUS_NO_MORE_FILES or hard error
+                            }
+                            first_query = false;
 
-                            FindClose(hFind);
+                            for (char* p = enum_buf;;) {
+                                auto* e = reinterpret_cast<NtFileIdFullDirInfo*>(p);
+                                const ULONG next = e->NextEntryOffset;
+                                const wchar_t* nm = use_ids
+                                    ? e->FileName
+                                    : reinterpret_cast<const wchar_t*>(p + NT_DIR_INFO_BASIC_NAME_OFFSET);
+                                const size_t name_w_len = e->FileNameLength / sizeof(wchar_t);
+
+                                const bool is_dot =
+                                    (name_w_len == 1 && nm[0] == L'.') ||
+                                    (name_w_len == 2 && nm[0] == L'.' && nm[1] == L'.');
+
+                                if (!is_dot && name_w_len > 0 && name_w_len < 512 &&
+                                    !(e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+
+                                    std::memcpy(name_buf, nm, name_w_len * sizeof(wchar_t));
+                                    name_buf[name_w_len] = L'\0';
+
+                                    char name_u8[2048];
+                                    size_t name_u8_len = 0;
+
+                                    if (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                                        if (!should_skip_dir_name(name_buf) &&
+                                            wstr_to_utf8_fast(name_buf, name_w_len, name_u8, sizeof(name_u8) - 1, name_u8_len)) {
+
+                                            HANDLE child = nt_open_dir_for_list(task.handle, name_buf, name_w_len);
+                                            if (child != INVALID_HANDLE_VALUE) {
+                                                size_t sub_rel_len = task.rel_len ? (task.rel_len + 1 + name_u8_len) : name_u8_len;
+                                                char* sub_rel = arena->alloc_char(sub_rel_len + 1);
+                                                if (task.rel_len) {
+                                                    std::memcpy(sub_rel, task.rel, task.rel_len);
+                                                    sub_rel[task.rel_len] = '/';
+                                                    std::memcpy(sub_rel + task.rel_len + 1, name_u8, name_u8_len);
+                                                } else {
+                                                    std::memcpy(sub_rel, name_u8, name_u8_len);
+                                                }
+                                                sub_rel[sub_rel_len] = '\0';
+
+                                                local_dirs.push_back({ child, sub_rel, sub_rel_len });
+                                                if (local_dirs.size() >= DIR_PUSH_BATCH)
+                                                    dir_queue.push_batch(local_dirs);
+                                            }
+                                        }
+                                    } else {
+                                        uint64_t fid = use_ids ? static_cast<uint64_t>(e->FileId.QuadPart) : 0;
+
+                                        if ((exclude_id == 0 || fid != exclude_id) &&
+                                            wstr_to_utf8_fast(name_buf, name_w_len, name_u8, sizeof(name_u8) - 1, name_u8_len)) {
+
+                                            size_t sub_rel_len = task.rel_len ? (task.rel_len + 1 + name_u8_len) : name_u8_len;
+                                            char* sub_rel = arena->alloc_char(sub_rel_len + 1);
+                                            if (task.rel_len) {
+                                                std::memcpy(sub_rel, task.rel, task.rel_len);
+                                                sub_rel[task.rel_len] = '/';
+                                                std::memcpy(sub_rel + task.rel_len + 1, name_u8, name_u8_len);
+                                            } else {
+                                                std::memcpy(sub_rel, name_u8, name_u8_len);
+                                            }
+                                            sub_rel[sub_rel_len] = '\0';
+
+                                            bool excluded_by_path =
+                                                fid == 0 && !out_rel_lower.empty() &&
+                                                sub_rel_len == out_rel_lower.size() &&
+                                                ascii_ieq(sub_rel, out_rel_lower.data(), sub_rel_len);
+
+                                            if (!excluded_by_path) {
+                                                wchar_t* name_a = arena->alloc_wchar(name_w_len + 1);
+                                                std::memcpy(name_a, name_buf, (name_w_len + 1) * sizeof(wchar_t));
+
+                                                local_files.push_back({
+                                                    sub_rel,
+                                                    name_a,
+                                                    task.handle,
+                                                    static_cast<uint64_t>(e->EndOfFile.QuadPart),
+                                                    static_cast<uint32_t>(sub_rel_len),
+                                                    static_cast<uint16_t>(name_w_len),
+                                                    is_known_binary(name_buf)
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (next == 0) break;
+                                p += next;
+                            }
                         }
                     }
 
@@ -1360,6 +1727,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 }
 
                 dir_queue.push_batch(local_dirs);
+                VirtualFree(enum_buf, 0, MEM_RELEASE);
                 MutexGuard lk(g_arena_mtx);
                 g_arenas.push_back(std::move(arena));
             });
@@ -1367,6 +1735,8 @@ int wmain(int argc, wchar_t* argv[]) {
 
         for (auto& w : workers) w.join();
     }
+
+    QueryPerformanceCounter(&p1);
 
     size_t total_files = 0;
     for (const auto& v : thread_files) total_files += v.size();
@@ -1392,20 +1762,6 @@ int wmain(int argc, wchar_t* argv[]) {
     for (uint32_t idx : order) sorted_files.push_back(files[idx]);
     files.swap(sorted_files);
 
-    HANDLE hOut = CreateFileW(
-        output_abs.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-
-    if (hOut == INVALID_HANDLE_VALUE) {
-        std::fputs("Error: cannot create output file.\n", stderr);
-        return 1;
-    }
-
     std::string header = build_repo_header(root_abs, files, file_list_mode);
     if (!write_all(hOut, header.data(), header.size())) {
         std::fputs("Error: failed to write header.\n", stderr);
@@ -1413,13 +1769,15 @@ int wmain(int argc, wchar_t* argv[]) {
         return 1;
     }
 
+    QueryPerformanceCounter(&p2);
+
     const size_t nfiles = files.size();
     std::vector<ResultSlot> slots(nfiles);
 
     alignas(64) std::atomic<size_t> next_index{0};
     alignas(64) std::atomic<size_t> write_index{0};
 
-    const size_t max_ahead = std::max<size_t>(proc_threads * WORK_CHUNK * 8, 64);
+    const size_t max_ahead = std::max<size_t>(proc_threads * WORK_CHUNK * 8, 512);
     MemoryBudget budget(inflight_limit_mb * 1024ull * 1024ull);
 
     std::vector<HANDLE> proc_heaps(proc_threads);
@@ -1437,8 +1795,11 @@ int wmain(int argc, wchar_t* argv[]) {
         if (!writer_heap) std::abort();
 
         char* write_buf = heap_alloc_or_abort(writer_heap, WRITE_BUFFER_LIMIT);
-        char* stream_buf = static_cast<char*>(VirtualAlloc(nullptr, STREAM_IO_CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        char* stream_buf = static_cast<char*>(VirtualAlloc(nullptr, 2 * STREAM_IO_CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         if (!stream_buf) std::abort();
+        HANDLE stream_ev_a = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE stream_ev_b = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!stream_ev_a || !stream_ev_b) std::abort();
 
         size_t write_pos = 0;
 
@@ -1493,12 +1854,14 @@ int wmain(int argc, wchar_t* argv[]) {
                             }
                         }
 
-                        payload_free(s.heap, s.data, static_cast<AllocKind>(s.alloc_kind));
+                        payload_free(s.heap, s.data, static_cast<AllocKind>(s.alloc_kind), s.budget);
                         if (s.budget) budget.release(s.budget);
                     }
                 } else if (s.kind == SLOT_STREAM) {
                     flush();
-                    if (!write_streamed_file(hOut, files[i], stream_buf, STREAM_IO_CHUNK)) {
+                    if (!write_streamed_file(hOut, files[i],
+                                             stream_buf, stream_buf + STREAM_IO_CHUNK, STREAM_IO_CHUNK,
+                                             stream_ev_a, stream_ev_b)) {
                         std::fputs("Error: failed to stream large file.\n", stderr);
                         std::abort();
                     }
@@ -1516,14 +1879,15 @@ int wmain(int argc, wchar_t* argv[]) {
 
             } while (i < nfiles && slots[i].ready.load(std::memory_order_acquire) != 0);
 
-            flush();
-
             size_t advanced = i - run_begin;
             if (advanced >= WORK_CHUNK * 2) write_index.notify_all();
             else if (advanced)             write_index.notify_one();
+            budget.poke(); // head-of-line advanced: let budget waiters re-check bypass
         }
 
         flush();
+        CloseHandle(stream_ev_a);
+        CloseHandle(stream_ev_b);
         VirtualFree(stream_buf, 0, MEM_RELEASE);
         heap_free(writer_heap, write_buf);
         HeapDestroy(writer_heap);
@@ -1574,7 +1938,8 @@ int wmain(int argc, wchar_t* argv[]) {
                     auto [base, end] = claim_chunk();
                     if (base >= end) break;
                     for (size_t i = base; i < end; ++i)
-                        process_file(files[i], scratch, slots[i], budget, local_heap, stream_large_threshold_bytes);
+                        process_file(files[i], scratch, slots[i], budget, local_heap,
+                                     stream_large_threshold_bytes, i, write_index);
                 }
             });
         }
@@ -1584,15 +1949,22 @@ int wmain(int argc, wchar_t* argv[]) {
     writer.join();
     CloseHandle(hOut);
 
-    for (HANDLE h : proc_heaps)
-        if (h) HeapDestroy(h);
-
-    g_arenas.clear();
+    if (profile) {
+        QueryPerformanceCounter(&p3);
+        std::fprintf(stderr,
+                     "[profile] enum=%.1fms sort+header=%.1fms process+write=%.1fms total=%.1fms files=%zu\n",
+                     qpc_ms(p0, p1, pf), qpc_ms(p1, p2, pf), qpc_ms(p2, p3, pf), qpc_ms(p0, p3, pf), nfiles);
+    }
 
     std::string out_utf8 = wstring_to_utf8(output_abs.c_str(), output_abs.size());
     normalize_slashes(out_utf8);
     std::printf("Wrote: %s\n", out_utf8.c_str());
-    return 0;
+
+    // Skip user-mode teardown (thousands of directory handles, worker
+    // heaps, metadata arenas): process rundown reclaims everything in
+    // the kernel far faster than freeing it piecemeal here would.
+    std::fflush(stdout);
+    ExitProcess(0);
 }
 
 #if !defined(_MSC_VER)

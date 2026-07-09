@@ -8,6 +8,9 @@ endif()
 
 add_executable(r2p main.cpp)
 
+# NT-native enumeration and relative opens (NtOpenFile / NtQueryDirectoryFile)
+target_link_libraries(r2p PRIVATE ntdll)
+
 set_target_properties(r2p PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON

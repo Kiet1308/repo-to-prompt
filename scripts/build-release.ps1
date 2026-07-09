@@ -31,7 +31,8 @@ $compileArgs = @(
     "-fno-exceptions",
     "-fno-rtti",
     "-static",
-    "-s"
+    "-s",
+    "-lntdll"
 )
 
 Write-Host "Compiling with $Compiler ..."
