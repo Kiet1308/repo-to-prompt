@@ -35,7 +35,7 @@
 // ================================================================
 
 static constexpr size_t PROBE_BYTES                = 8192;
-static constexpr size_t DIRECT_READ_LIMIT          = 64 * 1024;
+static constexpr size_t DIRECT_READ_LIMIT          = 256 * 1024;
 static constexpr size_t BATCH_BYTES                = 64 * 1024;
 static constexpr size_t BATCH_FILES                = 32;
 static constexpr size_t ENUM_BUF_BYTES             = 256 * 1024;
@@ -1348,6 +1348,16 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
         prefix.append(FENCE, FENCE_LEN);
         prefix += "\n\n";
         return write_all(hOut, prefix.data(), prefix.size());
+    }
+
+    // Reserve space once for a confirmed text stream. The logical EOF still
+    // advances only as bytes are emitted, including on a short source read.
+    LARGE_INTEGER output_size;
+    if (GetFileSizeEx(hOut, &output_size) &&
+        fe.size <= static_cast<uint64_t>(INT64_MAX - output_size.QuadPart)) {
+        FILE_ALLOCATION_INFO allocation{};
+        allocation.AllocationSize.QuadPart = output_size.QuadPart + static_cast<int64_t>(fe.size);
+        SetFileInformationByHandle(hOut, FileAllocationInfo, &allocation, sizeof(allocation));
     }
 
     bool wrote_any = false;

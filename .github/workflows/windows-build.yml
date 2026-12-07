@@ -62,6 +62,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/benchmark.py comparison-build/dist/r2p.exe build/dist/r2p.exe --root comparison-base --runs 9 --profile
 
+      - name: Measure file-read concurrency on nested sources
+        if: github.event_name == 'pull_request'
+        shell: python
+        run: |
+          import sys, tempfile
+          from pathlib import Path
+          from types import SimpleNamespace
+          sys.path.insert(0, "scripts")
+          import benchmark
+          with tempfile.TemporaryDirectory() as temp:
+              base = Path(temp)
+              root, count = benchmark.create_workloads(base)[1]
+              for threads in (1, 2, 4, 8, 16, 32):
+                  args = SimpleNamespace(baseline=Path("comparison-build/dist/r2p.exe").resolve(),
+                                         candidate=Path("build/dist/r2p.exe").resolve(), threads=threads,
+                                         runs=5, timeout=120, profile=True)
+                  print(f"Workers {threads}", flush=True)
+                  benchmark.compare(args, root, count, base / "output.md")
+
       - name: Prepare distributable
         shell: pwsh
         run: |
