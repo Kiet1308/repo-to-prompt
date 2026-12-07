@@ -528,8 +528,6 @@ static constexpr size_t BIN_BUCKETS  = 128;
 
 static LangEntry g_lang_table[LANG_BUCKETS];
 static BinEntry  g_bin_table[BIN_BUCKETS];
-static bool g_lang_init = false;
-static bool g_bin_init  = false;
 
 static void lang_insert(const char* ext, const char* lang) {
     uint32_t h = fnv1a_ct(ext);
@@ -548,11 +546,9 @@ static void bin_insert(const char* ext) {
 }
 
 static void init_tables() {
-    if (g_lang_init) return;
-    g_lang_init = true;
-    g_bin_init = true;
-    std::memset(g_lang_table, 0, sizeof(g_lang_table));
-    std::memset(g_bin_table, 0, sizeof(g_bin_table));
+    static bool initialized = false;
+    if (initialized) return;
+    initialized = true;
 
     lang_insert(".c","c");
     lang_insert(".cpp","cpp"); lang_insert(".cc","cpp"); lang_insert(".cxx","cpp");
@@ -1350,16 +1346,6 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
         return write_all(hOut, prefix.data(), prefix.size());
     }
 
-    // Reserve space once for a confirmed text stream. The logical EOF still
-    // advances only as bytes are emitted, including on a short source read.
-    LARGE_INTEGER output_size;
-    if (GetFileSizeEx(hOut, &output_size) &&
-        fe.size <= static_cast<uint64_t>(INT64_MAX - output_size.QuadPart)) {
-        FILE_ALLOCATION_INFO allocation{};
-        allocation.AllocationSize.QuadPart = output_size.QuadPart + static_cast<int64_t>(fe.size);
-        SetFileInformationByHandle(hOut, FileAllocationInfo, &allocation, sizeof(allocation));
-    }
-
     bool wrote_any = false;
     char last = '\n';
     bool failed = false;
@@ -1443,11 +1429,7 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
 // ================================================================
 
 static size_t compute_default_inflight_mb() {
-    // 128MB measured as fast as multi-GB budgets (the ordered writer
-    // drains far faster than workers produce, so the budget only
-    // smooths bursts), while bounding peak working set. Head-of-line
-    // bypass in MemoryBudget makes a small budget safe even for files
-    // larger than the whole budget.
+    // Admission in writer order lets a single oversized batch use an empty budget.
     return 128;
 }
 
@@ -1607,7 +1589,12 @@ int wmain(int argc, wchar_t* argv[]) {
 
         auto consume = [&](unsigned tid) {
             while (Directory* dir = queue.pop()) {
-                scan_directory(*dir, enum_scratch[tid], exclude_id, out_rel_lower);
+                for (;;) {
+                    scan_directory(*dir, enum_scratch[tid], exclude_id, out_rel_lower);
+                    if (dir->children.size() != 1) break;
+                    // A chain is still one job; no other worker could share it.
+                    dir = &dir->children.front();
+                }
                 queue.finish(*dir);
             }
         };

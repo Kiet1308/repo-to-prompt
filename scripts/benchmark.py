@@ -121,6 +121,10 @@ def check_cli(args, root):
     (root / "streamed.txt").write_bytes(b"S" * (2 * 1024**2 + 1))
     (root / "empty.lua").touch()
     (root / "blob").write_bytes(b"\0abc")
+    # In byte order the files a! and a0 fall on opposite sides of a/.
+    (root / "a").mkdir()
+    for name in ("a!", "a0", "a/東京", "CMakeLists.txt", ".ENV", "Jenkinsfile"):
+        (root / name).write_text(name, encoding="utf-8")
     output = root / "snapshot.md"
     output.touch()
     os.link(output, root / "alias.md")
@@ -132,7 +136,7 @@ def check_cli(args, root):
                 subprocess.run([exe, "-r", root, "-o", output, "--threads", threads,
                                 "--inflight-mb", "1", "--stream-large-mb", "1", mode],
                                stdout=subprocess.PIPE, check=True, timeout=args.timeout)
-                digests.append(snapshot_digest(output, 27))
+                digests.append(snapshot_digest(output, 33))
                 data = output.read_bytes()
                 if b"## File: alias.md\n" in data or b"## File: snapshot.md\n" in data:
                     raise ValueError(f"{exe} included the output in its snapshot")
@@ -140,6 +144,19 @@ def check_cli(args, root):
                     raise ValueError(f"{exe} did not honor {mode}")
             if digests[0] != digests[1]:
                 raise ValueError(f"Snapshot mismatch with --threads {threads} {mode}")
+    # The full UTF-8 root can exceed 256 bytes on ordinary Win32 paths.
+    long_root = root.parent / ("界" * 80)
+    long_root.mkdir()
+    (long_root / "file.txt").write_bytes(b"ok")
+    long_output = root.parent / "long.md"
+    subprocess.run([args.candidate, "-r", long_root, "-o", long_output],
+                   stdout=subprocess.PIPE, check=True, timeout=args.timeout)
+    snapshot_digest(long_output, 1)
+    with long_output.open("rb") as stream:
+        stream.readline()
+        stream.readline()
+        if stream.readline() != b"Root: " + long_root.as_posix().encode("utf-8") + b"\n":
+            raise ValueError("The snapshot truncated the UTF-8 root path")
     print("CLI checks passed (1 MiB budget, streaming, file-list modes and output hard link).",
           flush=True)
 
