@@ -16,7 +16,7 @@ reparse-point output is rejected. Restart to explicitly rescan.
 """
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
 from functools import lru_cache
 from ctypes import wintypes
@@ -25,6 +25,7 @@ from datetime import datetime
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -38,6 +39,13 @@ FENCE = b"~" * 16
 STAMP = re.compile(rb"\nGenerated: (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\n")
 RECORD = struct.Struct("<IBBHQQ")
 REPARSE = 0x400
+# Match should_skip_dir_name() in the native scanner; only parents are filtered.
+SKIPPED_DIRS = frozenset({
+    ".git", "node_modules", "dist", "build", "out", "target", ".next", ".cache",
+    ".turbo", ".parcel-cache", ".svelte-kit", "coverage", ".idea", ".vs",
+    "__pycache__", ".venv", "venv", ".nuxt", ".output", ".terraform",
+    ".mypy_cache", ".pytest_cache", ".tox",
+})
 
 
 class Rescan(Exception):
@@ -127,7 +135,8 @@ class Subscription:
                 raise Rescan
             # Filter individual records so a rename crossing the boundary
             # retains its visible side. A file named .git is still visible.
-            if not any(part.lower() in (".git", "node_modules") for part in name.split("/")[:-1]):
+            if not any(part.isascii() and part.lower() in SKIPPED_DIRS
+                       for part in name.split("/")[:-1]):
                 if self.flags == 0x18 and action != 3:
                     raise Rescan
                 names.add(name)
@@ -381,6 +390,17 @@ def same_snapshot(a, b):
                 return True
 
 
+@contextmanager
+def adjacent_temp(parent):
+    fd, name = tempfile.mkstemp(prefix=".r2p-", suffix=".tmp", dir=parent)
+    os.close(fd)
+    path = Path(name)
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def publish_file(tmp, output):
     # A reader may briefly hold a Windows handle without delete sharing.
     deadline = time.monotonic() + 1
@@ -391,10 +411,22 @@ def publish_file(tmp, output):
                 # Preserve the existing destination's ACL and attributes.
                 if not windows_api().ReplaceFileW(str(output), str(tmp), None, 0, None, None):
                     raise ctypes.WinError(ctypes.get_last_error())
-            else:
-                # On Windows rename fails if another writer just created the target.
+            elif tmp.parent == output.parent:
+                # This new file inherits its security descriptor from the destination directory.
+                # Rename fails if another writer created the target after our existence check.
                 os.rename(tmp, output)
+            else:
+                # The prior output disappeared during an update. Recreate it with the
+                # destination's inherited security, not the private staging directory's.
+                with adjacent_temp(output.parent) as fresh:
+                    with tmp.open("rb") as src, fresh.open("wb") as dst:
+                        shutil.copyfileobj(src, dst, 1024**2)
+                    publish_file(fresh, output)
+                tmp.unlink()
             return
+        except FileNotFoundError:
+            if output.exists() or not tmp.exists() or time.monotonic() >= deadline:
+                raise
         except FileExistsError:
             if time.monotonic() >= deadline:
                 raise
@@ -405,27 +437,47 @@ def publish_file(tmp, output):
 
 
 class Snapshot:
-    def __init__(self, exe, root, output):
+    def __init__(self, exe, root, output, staging=None):
         self.exe, self.root, self.output = exe, root, output
+        self.staging = staging
         self.pack = None
         self.ready = False
         self.published = None
 
+    @contextmanager
+    def stage_directory(self):
+        if self.staging is None:
+            with tempfile.TemporaryDirectory(prefix=".r2p-", dir=self.output.parent) as path:
+                yield Path(path)
+        else:
+            try:
+                yield self.staging
+            except BaseException:
+                # A short copy or failed publication can leave a partial file.
+                # The next full render requires fresh output and layout paths.
+                for name in ("snapshot.tmp", "layout.bin"):
+                    (self.staging / name).unlink(missing_ok=True)
+                raise
+
     def rebuild(self):
         check_output(self.output)
-        with tempfile.TemporaryDirectory(prefix=".r2p-", dir=self.output.parent) as scratch:
-            tmp = Path(scratch) / "snapshot.tmp"
-            layout = Path(scratch) / "layout.bin"
+        with self.stage_directory() as scratch, ExitStack() as stack:
+            tmp = (scratch / "snapshot.tmp" if self.output.exists()
+                   else stack.enter_context(adjacent_temp(self.output.parent)))
+            layout = scratch / "layout.bin"
             env = {**os.environ, "R2P_LAYOUT_PATH": str(layout)}
             subprocess.run([self.exe, "-r", self.root, "-o", tmp], env=env,
                            stdout=subprocess.DEVNULL, check=True)
             if not layout.is_file():
                 raise RuntimeError("The executable did not produce R2P_LAYOUT_PATH; use the indexed build")
             pack = decode_layout(layout, tmp)
+            layout.unlink()
             check_output(self.output)
             publish = not self.ready or not self.output.exists() or not same_snapshot(tmp, self.output)
             if publish:
                 publish_file(tmp, self.output)
+            else:
+                tmp.unlink()
             self.pack = pack
             self.published = signature(self.output.stat())
             self.ready = True
@@ -437,8 +489,8 @@ class Snapshot:
                 signature(self.output.stat()) != self.published):
             return self.rebuild()
         try:
-            with tempfile.TemporaryDirectory(prefix=".r2p-", dir=self.output.parent) as scratch:
-                tmp = Path(scratch) / "snapshot.tmp"
+            with self.stage_directory() as scratch:
+                tmp = scratch / "snapshot.tmp"
                 try:
                     edits = self.pack.stage(self.root, names, tmp, self.output, self.published)
                 except FileNotFoundError as exc:
@@ -466,9 +518,10 @@ def run(exe, root, output):
     if output.is_relative_to(root):
         raise ValueError("Place the output outside the watched tree")
     check_output(output)
-    snapshot = Snapshot(exe, root, output)
     k = windows_api()
     with ExitStack() as stack:
+        staging = stack.enter_context(tempfile.TemporaryDirectory(prefix=".r2p-", dir=output.parent))
+        snapshot = Snapshot(exe, root, output, staging=Path(staging))
         # Separate subscriptions distinguish ACL/attribute/name changes from data writes.
         structure = Subscription(k, root, 0x147)
         stack.callback(structure.close)
