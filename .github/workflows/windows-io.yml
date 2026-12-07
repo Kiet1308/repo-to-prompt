@@ -1,0 +1,51 @@
+name: Native Windows snapshot I/O experiments
+on:
+  push:
+    branches: [experiments/snapshot-io]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-libgit2
+            patch
+      - name: Build standalone filesystem and pack readers
+        shell: msys2 {0}
+        run: |
+          set -eu
+          mkdir -p trials/first trials/stream
+          cp main.cpp trials/first/main.cpp
+          cp main.cpp trials/stream/main.cpp
+          (cd trials/first && patch -p1 < ../../experiments/first-scan.patch)
+          (cd trials/stream && patch -p1 < ../../experiments/stream-proto.patch)
+          flags=(-std=c++20 -O3 -DNDEBUG -mavx2 -mbmi -mbmi2 -mpopcnt -mlzcnt -flto=auto -fno-exceptions -fno-rtti)
+          for path in main.cpp trials/first/main.cpp trials/stream/main.cpp; do
+            g++ "${flags[@]}" "$path" -o "${path%.cpp}.exe" -static -s -lntdll -lshell32
+          done
+          g++ "${flags[@]}" experiments/pack.cpp -o trials/pack.exe -municode -static-libgcc -static-libstdc++ -lgit2 -lntdll -lshell32
+          cygpath -aw /ucrt64/bin >> "$GITHUB_PATH"
+      - name: Arbitrary working tree with and without read-ahead
+        shell: pwsh
+        run: python scripts/benchmark.py main.exe trials/first/main.exe --profile --runs 9
+      - name: Streamed file transfer and wall-time controls
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: python experiments/large_test.py main.exe trials/stream/main.exe
+      - name: First export of a packed Git revision
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: python experiments/pack_test.py main.exe trials/pack.exe
+      - name: Incremental full-file publication after edits
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: python experiments/live_probe.py main.exe --edits 24 --with-scan --watch

@@ -1,0 +1,158 @@
+--- a/main.cpp
++++ b/main.cpp
+@@ -752,14 +752,17 @@
+ // Metadata structures
+ // ================================================================
+ 
++enum class EarlyKind : uint8_t { Unread, Text, Binary, Failed };
++
+ struct FileEntry {
+     const char*    rel_path = nullptr; // UTF-8, arena-owned
+     const wchar_t* name = nullptr;     // arena-owned; absent when no file open is needed
+-    HANDLE         parent = nullptr;   // open directory handle (owned by the run)
++    union { HANDLE parent = nullptr; const char* early_record; };
+     uint64_t       size = 0;
+     uint32_t       rel_len = 0;
+     uint16_t       name_len = 0;       // wchars, excluding terminator
+     bool           known_binary = false;
++    EarlyKind      early_kind = EarlyKind::Unread;
+ };
+ 
+ // Child relative paths end in '/'. Every descendant then compares as one
+@@ -839,6 +842,40 @@
+         }
+         if (wake_all) cv.notify_all();
+         else if (!dir.children.empty()) cv.notify_one();
++    }
++};
++
++static bool read_exact(HANDLE, char*, size_t);
++
++struct EarlyBodies {
++    std::unique_ptr<char[]> bytes;
++    size_t capacity;
++    std::atomic<size_t> used{0};
++
++    explicit EarlyBodies(size_t limit) : capacity(limit) {}
++
++    // Only leaf work runs here. That makes directory discovery independent
++    // of file reads in inner nodes, even when a root has thousands of files.
++    void read_leaf(Directory& dir) {
++        if (!dir.children.empty()) return;
++        for (auto& f : dir.files) {
++            if (f.known_binary || !f.size || f.size > PROBE_BYTES) continue;
++            size_t at = used.load(std::memory_order_relaxed);
++            do {
++                if (sizeof(HANDLE) + f.size > capacity - at) return;
++            } while (!used.compare_exchange_weak(at, at + sizeof(HANDLE) + static_cast<size_t>(f.size),
++                                                 std::memory_order_relaxed));
++            char* record = bytes.get() + at;
++            std::memcpy(record, &f.parent, sizeof(HANDLE));
++            char* out = record + sizeof(HANDLE);
++            HANDLE h = nt_open_file_for_read(f.parent, f.name, f.name_len, false);
++            bool ok = h != INVALID_HANDLE_VALUE && read_exact(h, out, static_cast<size_t>(f.size));
++            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
++            f.early_record = record;
++            if (!ok) f.early_kind = EarlyKind::Failed;
++            else if (has_null_byte(out, static_cast<size_t>(f.size))) f.early_kind = EarlyKind::Binary;
++            else f.early_kind = EarlyKind::Text;
++        }
+     }
+ };
+ 
+@@ -1030,11 +1067,12 @@
+         do {
+             const FileEntry& file = files[i];
+             if (needs_own_batch(file)) break;
+-            size_t body = file.known_binary ? 0 : static_cast<size_t>(file.size);
++            size_t body = (file.known_binary || file.early_kind == EarlyKind::Binary ||
++                           file.early_kind == EarlyKind::Failed) ? 0 : static_cast<size_t>(file.size);
+             size_t cap = body + file.rel_len + framing;
+             if (i > batch.begin && batch.capacity + cap > BATCH_BYTES) break;
+             batch.capacity += cap;
+-            if (body) batch.metadata_only = false;
++            if (body && file.early_kind == EarlyKind::Unread) batch.metadata_only = false;
+             ++i;
+         } while (i < files.size() && i - batch.begin < BATCH_FILES);
+         batch.end = i;
+@@ -1241,9 +1279,15 @@
+ }
+ 
+ static size_t append_small_file(char* out, const FileEntry& fe) {
+-    if (fe.known_binary) return append_placeholder(out, fe, SLOT_BINARY);
++    if (fe.known_binary || fe.early_kind == EarlyKind::Binary)
++        return append_placeholder(out, fe, SLOT_BINARY);
++    if (fe.early_kind == EarlyKind::Failed) return append_placeholder(out, fe, SLOT_UNREADABLE);
+     size_t prefix = append_file_prefix(out, fe, detect_lang_from_path(fe.rel_path, fe.rel_len));
+     if (!fe.size) return finish_text(out, prefix);
++    if (fe.early_kind == EarlyKind::Text) {
++        std::memcpy(out + prefix, fe.early_record + sizeof(HANDLE), static_cast<size_t>(fe.size));
++        return finish_text(out, prefix + static_cast<size_t>(fe.size));
++    }
+ 
+     HANDLE h = nt_open_file_for_read(fe.parent, fe.name, fe.name_len, false);
+     if (h == INVALID_HANDLE_VALUE) return append_placeholder(out, fe, SLOT_UNREADABLE);
+@@ -1571,6 +1615,9 @@
+         }
+     }
+ 
++    const size_t inflight_bytes = inflight_limit_mb * 1024ull * 1024ull;
++    EarlyBodies early(std::min<size_t>(inflight_bytes / 4, 16 * 1024 * 1024));
++
+     Directory root{root_dir, nullptr, "", 0, 0, {}, {}};
+     std::vector<EnumScratch> enum_scratch(enum_threads);
+ 
+@@ -1583,6 +1630,7 @@
+         branch = &branch->children.front();
+     }
+     if (!branch->children.empty()) {
++        early.bytes.reset(new char[early.capacity]);
+         DirQueue queue;
+         for (auto& child : branch->children) queue.pending.push_back(&child);
+         queue.outstanding = queue.pending.size();
+@@ -1596,6 +1644,7 @@
+                     dir = &dir->children.front();
+                 }
+                 queue.finish(*dir);
++                if (tid < proc_threads) early.read_leaf(*dir);
+             }
+         };
+         std::vector<std::thread> workers;
+@@ -1622,7 +1671,28 @@
+     size_t io_batches = 0;
+     auto batches = make_batches(files, stream_large_mb * 1024ull * 1024ull, io_batches);
+     std::vector<ResultSlot> slots(batches.size());
+-    BatchQueue queue(batches, inflight_limit_mb * 1024ull * 1024ull);
++    // BatchQueue permits a single oversized buffer when otherwise empty.
++    // If it would overlap the read-ahead reservation, release the reservation
++    // and use the original read path, preserving even very small CLI budgets.
++    if (!early.used.load() || std::any_of(batches.begin(), batches.end(), [&](const WorkBatch& b) {
++            return !b.metadata_only && b.capacity > inflight_bytes - early.capacity;
++        })) {
++        if (early.used.load()) {
++            for (FileEntry& f : files) {
++                if (f.early_kind != EarlyKind::Unread) {
++                    HANDLE parent;
++                    std::memcpy(&parent, f.early_record, sizeof(parent));
++                    f.parent = parent;
++                    f.early_kind = EarlyKind::Unread;
++                }
++            }
++            batches = make_batches(files, stream_large_mb * 1024ull * 1024ull, io_batches);
++            slots = std::vector<ResultSlot>(batches.size());
++        }
++        early.bytes.reset();
++        early.capacity = 0;
++    }
++    BatchQueue queue(batches, inflight_bytes - early.capacity);
+     const bool inline_worker = io_batches == 1;
+     size_t worker_count = inline_worker ? 0 : std::min<size_t>(proc_threads, io_batches);
+ 
+@@ -1743,6 +1813,7 @@
+ 
+     if (profile) {
+         QueryPerformanceCounter(&p3);
++        std::fprintf(stderr, "[early] read=%zu reserve=%zu\n", early.used.load(), early.capacity);
+         std::fprintf(stderr,
+                      "[profile] enum=%.1fms sort+header=%.1fms process+write=%.1fms total=%.1fms files=%zu\n",
+                      qpc_ms(p0, p1, pf), qpc_ms(p1, p2, pf), qpc_ms(p2, p3, pf), qpc_ms(p0, p3, pf), nfiles);

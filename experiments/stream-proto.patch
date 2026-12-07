@@ -1,0 +1,129 @@
+--- a/main.cpp
++++ b/main.cpp
+@@ -1326,6 +1326,92 @@
+ // Writer helper for streaming large files
+ // ================================================================
+ 
++struct MappedCopyStats {
++    size_t attempted = 0;
++    size_t completed = 0;
++    uint64_t bytes = 0;
++    const char* last_fallback = "none";
++    DWORD last_error = 0;
++
++    void record_fallback(const char* stage) {
++        last_fallback = stage;
++        last_error = GetLastError();
++    }
++};
++static MappedCopyStats mapped_stats;
++
++enum class MappedCopy { done, retry_buffered, output_error };
++
++// On success the body except for its final byte has been written. The
++// caller emits that byte with its Markdown trailer. No source view is ever
++// dereferenced in user code, including when a remote or damaged page faults.
++static MappedCopy try_mapped_body(HANDLE source, HANDLE output, uint64_t size,
++                                  HANDLE event, char& last) {
++    ++mapped_stats.attempted;
++    LARGE_INTEGER zero{}, initial_output{};
++    if (!SetFilePointerEx(output, zero, &initial_output, FILE_CURRENT)) {
++        mapped_stats.record_fallback("output position");
++        return MappedCopy::retry_buffered;
++    }
++
++    // An explicit maximum prevents reading the zero padding in the last
++    // mapped page if the source has shrunk since directory enumeration.
++    HANDLE mapping = CreateFileMappingW(source, nullptr, PAGE_READONLY,
++        static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
++    if (!mapping) {
++        mapped_stats.record_fallback("create mapping");
++        return MappedCopy::retry_buffered;
++    }
++
++    constexpr DWORD window = 16 * 1024 * 1024; // multiple of Win64 allocation granularity
++    bool complete = true, attempted_write = false;
++    uint64_t offset = 0;
++    while (offset < size - 1) {
++        DWORD count = static_cast<DWORD>(std::min<uint64_t>(window, size - 1 - offset));
++        const char* view = static_cast<const char*>(MapViewOfFile(mapping, FILE_MAP_READ,
++            static_cast<DWORD>(offset >> 32), static_cast<DWORD>(offset), count));
++        if (!view) {
++            mapped_stats.record_fallback("map view");
++            complete = false;
++            break;
++        }
++        attempted_write = true;
++        complete = write_all(output, view, count);
++        if (!complete) mapped_stats.record_fallback("write view");
++        UnmapViewOfFile(view);
++        if (!complete) break;
++        offset += count;
++    }
++
++    if (complete) {
++        // This byte both determines the fence placement and appears in the
++        // result. A memory-mapped load could raise EXCEPTION_IN_PAGE_ERROR.
++        OVERLAPPED ov{};
++        ov.Offset = static_cast<DWORD>((size - 1) & 0xffffffff);
++        ov.OffsetHigh = static_cast<DWORD>((size - 1) >> 32);
++        ov.hEvent = event;
++        DWORD got = 0;
++        complete = (ReadFile(source, &last, 1, nullptr, &ov) ||
++                    GetLastError() == ERROR_IO_PENDING) &&
++                   GetOverlappedResult(source, &ov, &got, TRUE) && got == 1;
++        if (!complete) mapped_stats.record_fallback("last byte");
++    }
++    CloseHandle(mapping);
++
++    if (complete) {
++        ++mapped_stats.completed;
++        mapped_stats.bytes += offset;
++        return MappedCopy::done;
++    }
++
++    // Even a failed write can have produced a prefix. Retry from the same
++    // body offset and discard partial tail bytes before an ordinary read.
++    if (attempted_write &&
++        (!SetFilePointerEx(output, initial_output, nullptr, FILE_BEGIN) || !SetEndOfFile(output)))
++        return MappedCopy::output_error;
++    return MappedCopy::retry_buffered;
++}
++
+ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
+                                 char* buf_a, char* buf_b, size_t io_cap,
+                                 HANDLE ev_a, HANDLE ev_b) {
+@@ -1346,8 +1432,19 @@
+         return write_all(hOut, prefix.data(), prefix.size());
+     }
+ 
++    char last = '\n';
++    MappedCopy mapped = try_mapped_body(h, hOut, fe.size, ev_a, last);
++    if (mapped != MappedCopy::retry_buffered) {
++        CloseHandle(h);
++        if (mapped == MappedCopy::output_error) return false;
++        prefix.assign(1, last);
++        if (last != '\n') prefix += '\n';
++        prefix.append(FENCE, FENCE_LEN);
++        prefix += "\n\n";
++        return write_all(hOut, prefix.data(), prefix.size());
++    }
++
+     bool wrote_any = false;
+-    char last = '\n';
+     bool failed = false;
+     bool out_error = false;
+ 
+@@ -1748,6 +1845,12 @@
+                      qpc_ms(p0, p1, pf), qpc_ms(p1, p2, pf), qpc_ms(p2, p3, pf), qpc_ms(p0, p3, pf), nfiles);
+     }
+ 
++    if (GetEnvironmentVariableW(L"R2P_STREAM_PROFILE", nullptr, 0)) {
++        std::fprintf(stderr, "[map] attempted=%zu completed=%zu bytes=%llu last-fallback=%s error=%lu\n",
++            mapped_stats.attempted, mapped_stats.completed,
++            static_cast<unsigned long long>(mapped_stats.bytes),
++            mapped_stats.last_fallback, static_cast<unsigned long>(mapped_stats.last_error));
++    }
+     std::string out_utf8 = wstring_to_utf8(output_abs.c_str(), output_abs.size());
+     normalize_slashes(out_utf8);
+     std::printf("Wrote: %s\n", out_utf8.c_str());
