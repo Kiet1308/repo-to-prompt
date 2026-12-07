@@ -132,6 +132,32 @@ Binary files are not dumped into the output. Instead, `r2p` inserts a short plac
   - `coverage`
   - `__pycache__`
 
+## Repeated snapshots on Windows
+
+The Windows artifact includes two optional Python helpers. Both take the path to the newly built `r2p.exe` and require Python 3.9 or newer.
+
+To keep one local worktree exported while editing, run:
+
+```powershell
+py live_snapshot.py .\r2p.exe --root D:\Code\my-project --output D:\Exports\my-project.md
+```
+
+The destination folder must exist outside the watched tree. `READY` means the first full Markdown file has been published. `UPDATED` means a replacement is available. Press Ctrl+C to stop. The watcher indexes the exact byte ranges written by the native renderer and reuses unchanged sections. Structural or security changes and notification overflow trigger a fresh native scan. Writes through an outside hard-link alias and changes to sharing locks may require an explicit restart to refresh.
+
+To keep a worker ready for independent, full scans of different folders, run:
+
+```powershell
+py ready_worker.py .\r2p.exe
+```
+
+Send one JSON object per line when the worker reports readiness. Paths can use forward slashes on Windows.
+
+```json
+{"root":"D:/Code/my-project","output":"D:/Exports/my-project.md"}
+```
+
+The scanner learns the root from that request and reads the current working tree. Startup happens before the request. Each completed request produces a full snapshot.
+
 ## Build from source
 
 ### Option 1: PowerShell release script

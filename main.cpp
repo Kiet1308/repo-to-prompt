@@ -1272,19 +1272,22 @@ static size_t append_small_file(char* out, const FileEntry& fe) {
 }
 
 static size_t fill_small_batch(char* out, const std::vector<FileEntry>& files,
-                               const WorkBatch& batch) {
+                               const WorkBatch& batch, uint64_t* section_lengths) {
     size_t size = 0;
-    for (size_t i = batch.begin; i < batch.end; ++i)
-        size += append_small_file(out + size, files[i]);
+    for (size_t i = batch.begin; i < batch.end; ++i) {
+        size_t n = append_small_file(out + size, files[i]);
+        if (section_lengths) section_lengths[i] = n;
+        size += n;
+    }
     return size;
 }
 
 static void process_batch(const std::vector<FileEntry>& files, const WorkBatch& batch,
-                          ResultSlot& slot, HANDLE heap, char* probe) {
+                          ResultSlot& slot, HANDLE heap, char* probe, uint64_t* lengths) {
     slot.heap = heap;
     if (!batch.large) {
         slot.data = payload_alloc_or_abort(heap, batch.capacity, slot.alloc_kind);
-        slot.size = fill_small_batch(slot.data, files, batch);
+        slot.size = fill_small_batch(slot.data, files, batch, lengths);
         slot.publish(SLOT_BUFFER);
         return;
     }
@@ -1328,12 +1331,17 @@ static void process_batch(const std::vector<FileEntry>& files, const WorkBatch& 
 
 static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
                                 char* buf_a, char* buf_b, size_t io_cap,
-                                HANDLE ev_a, HANDLE ev_b) {
+                                HANDLE ev_a, HANDLE ev_b, uint64_t* section_length) {
+    auto write_piece = [&](const char* bytes, size_t size) {
+        if (!write_all(hOut, bytes, size)) return false;
+        if (section_length) *section_length += size;
+        return true;
+    };
     const char* lang = detect_lang_from_path(fe.rel_path, fe.rel_len);
 
     std::string prefix(9 + size_t(fe.rel_len) + 2 + FENCE_LEN + std::strlen(lang) + 1, '\0');
     append_file_prefix(prefix.data(), fe, lang);
-    if (!write_all(hOut, prefix.data(), prefix.size())) return false;
+    if (!write_piece(prefix.data(), prefix.size())) return false;
 
     // Async handle: double-buffered overlapped reads hide read latency
     // behind output writes.
@@ -1343,7 +1351,7 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
         prefix.assign("_Unable to read file._\n");
         prefix.append(FENCE, FENCE_LEN);
         prefix += "\n\n";
-        return write_all(hOut, prefix.data(), prefix.size());
+        return write_piece(prefix.data(), prefix.size());
     }
 
     bool wrote_any = false;
@@ -1391,7 +1399,7 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
         // Only advance to the next offset after receiving this whole range.
         failed = got < requested || !issue(cur ^ 1);
 
-        if (!write_all(hOut, bufs[cur], got)) {
+        if (!write_piece(bufs[cur], got)) {
             out_error = true;
             break;
         }
@@ -1421,7 +1429,7 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
     if (failed) prefix += "_Unable to read file completely._\n";
     prefix.append(FENCE, FENCE_LEN);
     prefix += "\n\n";
-    return write_all(hOut, prefix.data(), prefix.size());
+    return write_piece(prefix.data(), prefix.size());
 }
 
 // ================================================================
@@ -1437,11 +1445,70 @@ static size_t compute_default_inflight_mb() {
 // Main
 // ================================================================
 
+// Windows x64 uses little-endian integers. Entries store no string
+// terminators or ABI-dependent padding on disk.
+struct LayoutRecord {
+    uint32_t path_length;
+    uint8_t known_binary;
+    uint8_t language_length;
+    uint16_t reserved;
+    uint64_t input_size;
+    uint64_t section_length;
+};
+static_assert(sizeof(LayoutRecord) == 24 && offsetof(LayoutRecord, input_size) == 8);
+
+static bool write_layout(const wchar_t* path, uint64_t header_length, uint64_t output_size,
+                         const std::vector<FileEntry>& files,
+                         const std::vector<uint64_t>& lengths) {
+    uint64_t total = header_length;
+    for (uint64_t n : lengths) {
+        if (!n || n > UINT64_MAX - total) return false;
+        total += n;
+    }
+    if (total != output_size || lengths.size() != files.size()) return false;
+
+    // A caller provides a fresh path in its own temporary directory. Never
+    // overwrite an existing file, including an alias for the snapshot.
+    HANDLE file = CreateFileW(path, GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    std::string block("R2PLAY01", 8);
+    block.reserve(64 * 1024);
+    const uint64_t count = files.size();
+    block.append(reinterpret_cast<const char*>(&header_length), sizeof(header_length));
+    block.append(reinterpret_cast<const char*>(&count), sizeof(count));
+    bool ok = true;
+    for (size_t i = 0; i < files.size() && ok; ++i) {
+        const FileEntry& f = files[i];
+        const char* language = detect_lang_from_path(f.rel_path, f.rel_len);
+        size_t lang_length = std::strlen(language);
+        if (!f.rel_len || lang_length > UINT8_MAX) {
+            ok = false;
+            break;
+        }
+        LayoutRecord record{f.rel_len, static_cast<uint8_t>(f.known_binary),
+                            static_cast<uint8_t>(lang_length), 0, f.size, lengths[i]};
+        block.append(reinterpret_cast<const char*>(&record), sizeof(record));
+        block.append(f.rel_path, f.rel_len);
+        block.append(language, lang_length);
+        if (block.size() >= 64 * 1024) {
+            ok = write_all(file, block.data(), block.size());
+            block.clear();
+        }
+    }
+    if (ok) ok = write_all(file, block.data(), block.size());
+    if (!ok) {
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition));
+    }
+    return CloseHandle(file) && ok;
+}
+
 static double qpc_ms(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER f) {
     return (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart;
 }
 
-int wmain(int argc, wchar_t* argv[]) {
+static int run_snapshot(int argc, wchar_t* argv[]) {
     init_tables();
 
     const bool profile = GetEnvironmentVariableW(L"R2P_PROFILE", nullptr, 0) != 0;
@@ -1463,6 +1530,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 "r2p v11\n"
                 "Usage: r2p [-r <root>] [-o <output.md>] [--inflight-mb <N>] [--stream-large-mb <N>]\n"
                 "           [--threads <N>] [--full-file-list | --no-file-list]\n"
+                "Use scripts/ready_worker.py for repeated full scans or scripts/live_snapshot.py to watch one tree.\n"
                 "Defaults: inflight=%zuMB, stream-large=%zuMB, threads=auto, file-list=auto\n",
                 inflight_limit_mb, stream_large_mb);
             return 0;
@@ -1619,6 +1687,21 @@ int wmain(int argc, wchar_t* argv[]) {
     QueryPerformanceCounter(&p2);
 
     const size_t nfiles = files.size();
+    std::wstring layout_path;
+    std::vector<uint64_t> layout_lengths;
+    const DWORD env_size = GetEnvironmentVariableW(L"R2P_LAYOUT_PATH", nullptr, 0);
+    if (env_size) {
+        layout_path.resize(env_size);
+        DWORD length = GetEnvironmentVariableW(L"R2P_LAYOUT_PATH", layout_path.data(), env_size);
+        if (!length || length >= env_size) {
+            std::fputs("Error: invalid R2P_LAYOUT_PATH.\n", stderr);
+            CloseHandle(hOut);
+            return 1;
+        }
+        layout_path.resize(length);
+        layout_lengths.resize(nfiles);
+    }
+    uint64_t* section_lengths = layout_path.empty() ? nullptr : layout_lengths.data();
     size_t io_batches = 0;
     auto batches = make_batches(files, stream_large_mb * 1024ull * 1024ull, io_batches);
     std::vector<ResultSlot> slots(batches.size());
@@ -1644,7 +1727,7 @@ int wmain(int argc, wchar_t* argv[]) {
             for (;;) {
                 size_t i = queue.claim();
                 if (i == batches.size()) return;
-                process_batch(files, batches[i], slots[i], heap, probe);
+                process_batch(files, batches[i], slots[i], heap, probe, section_lengths);
             }
         });
     }
@@ -1681,12 +1764,12 @@ int wmain(int argc, wchar_t* argv[]) {
         const WorkBatch& batch = batches[i];
         if (batch.metadata_only || (inline_worker && !batch.large && batch.capacity <= write_cap)) {
             char* dest = reserve_output(batch.capacity);
-            write_pos += fill_small_batch(dest, files, batch);
+            write_pos += fill_small_batch(dest, files, batch, section_lengths);
             continue;
         }
 
         ResultSlot& slot = slots[i];
-        if (inline_worker) process_batch(files, batch, slot, writer_heap, inline_probe);
+        if (inline_worker) process_batch(files, batch, slot, writer_heap, inline_probe, section_lengths);
         auto kind = slot.state.load(std::memory_order_acquire);
         if (kind == SLOT_PENDING) {
             slot.state.wait(SLOT_PENDING, std::memory_order_acquire);
@@ -1694,6 +1777,7 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         const FileEntry& first = files[batch.begin];
         if (kind == SLOT_BUFFER) {
+            if (section_lengths && batch.large) section_lengths[batch.begin] = slot.size;
             if (slot.size <= SMALL_WRITE_COALESCE_LIMIT && slot.size <= write_cap) {
                 char* dest = reserve_output(slot.size);
                 std::memcpy(dest, slot.data, slot.size);
@@ -1713,21 +1797,26 @@ int wmain(int argc, wchar_t* argv[]) {
                 if (!stream_buf || !stream_ev_a || !stream_ev_b) std::abort();
             }
             if (!write_streamed_file(hOut, first, stream_buf, stream_buf + STREAM_IO_CHUNK,
-                                     STREAM_IO_CHUNK, stream_ev_a, stream_ev_b)) {
+                                     STREAM_IO_CHUNK, stream_ev_a, stream_ev_b,
+                                     section_lengths ? &section_lengths[batch.begin] : nullptr)) {
                 std::fputs("Error: failed to stream large file.\n", stderr);
                 std::abort();
             }
         } else {
             // Header, path, binary marker, 20 size digits, and its suffix.
             size_t cap = 11ull + first.rel_len + sizeof("_Binary file skipped ( bytes)._\n\n") - 1 + 20;
+            size_t message_size;
             if (cap <= write_cap) {
                 char* dest = reserve_output(cap);
-                write_pos += append_placeholder(dest, first, kind);
+                message_size = append_placeholder(dest, first, kind);
+                write_pos += message_size;
             } else {
                 flush();
                 std::vector<char> message(cap);
-                write_output(message.data(), append_placeholder(message.data(), first, kind));
+                message_size = append_placeholder(message.data(), first, kind);
+                write_output(message.data(), message_size);
             }
+            if (section_lengths) section_lengths[batch.begin] = message_size;
         }
         if (!inline_worker) queue.release(batch.capacity);
     }
@@ -1739,7 +1828,16 @@ int wmain(int argc, wchar_t* argv[]) {
         VirtualFree(stream_buf, 0, MEM_RELEASE);
     }
     heap_free(writer_heap, write_buf);
-    CloseHandle(hOut);
+    LARGE_INTEGER output_size{};
+    bool size_ok = layout_path.empty() || GetFileSizeEx(hOut, &output_size);
+    bool closed = CloseHandle(hOut) != FALSE;
+    if (!layout_path.empty() &&
+        (!closed || !size_ok || output_size.QuadPart < 0 ||
+         !write_layout(layout_path.c_str(), header.size(), static_cast<uint64_t>(output_size.QuadPart),
+                       files, layout_lengths))) {
+        std::fputs("Error: failed to create complete snapshot layout.\n", stderr);
+        return 1;
+    }
 
     if (profile) {
         QueryPerformanceCounter(&p3);
@@ -1757,6 +1855,26 @@ int wmain(int argc, wchar_t* argv[]) {
     // the kernel far faster than freeing it piecemeal here would.
     std::fflush(stdout);
     ExitProcess(0);
+}
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc != 2 || std::wcscmp(argv[1], L"--standby"))
+        return run_snapshot(argc, argv);
+    // Prepare before the caller supplies either path. One worker serves one snapshot.
+    init_tables();
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!write_all(output, "READY\n", 6)) return 2;
+    uint32_t lengths[2]{};
+    if (!read_exact(input, reinterpret_cast<char*>(lengths), sizeof(lengths)) ||
+        !lengths[0] || !lengths[1] || lengths[0] >= 32768 || lengths[1] >= 32768) return 2;
+    std::wstring root(lengths[0], L'\0'), target(lengths[1], L'\0');
+    if (!read_exact(input, reinterpret_cast<char*>(root.data()), root.size() * sizeof(wchar_t)) ||
+        !read_exact(input, reinterpret_cast<char*>(target.data()), target.size() * sizeof(wchar_t)) ||
+        root.find(L'\0') != std::wstring::npos || target.find(L'\0') != std::wstring::npos) return 2;
+    wchar_t root_option[] = L"-r", output_option[] = L"-o";
+    wchar_t* request[] = {argv[0], root_option, root.data(), output_option, target.data(), nullptr};
+    return run_snapshot(5, request);
 }
 
 #if !defined(_MSC_VER)
