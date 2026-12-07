@@ -52,8 +52,6 @@
 
 static constexpr size_t PROBE_BYTES                = 8192;
 static constexpr size_t WORK_CHUNK                 = 16;
-static constexpr size_t DIR_POP_BATCH              = 16;
-static constexpr size_t DIR_PUSH_BATCH             = 128;
 static constexpr size_t ENUM_BUF_BYTES             = 256 * 1024;
 static constexpr size_t WRITE_BUFFER_LIMIT         = 8 * 1024 * 1024;
 static constexpr size_t SMALL_WRITE_COALESCE_LIMIT = 64 * 1024;
@@ -461,11 +459,11 @@ struct ArenaBlock {
 
 struct Arena {
     std::vector<ArenaBlock> blocks;
-    size_t default_block_size = 4ull * 1024ull * 1024ull;
+    size_t next_block_size = 64 * 1024;
     size_t current_cap = 0;
     size_t offset = 0;
 
-    Arena() { add_block(default_block_size); }
+    Arena() = default;
     ~Arena() {
         for (const auto& b : blocks)
             if (b.ptr) VirtualFree(b.ptr, 0, MEM_RELEASE);
@@ -475,7 +473,8 @@ struct Arena {
     Arena& operator=(const Arena&) = delete;
 
     void add_block(size_t min_size) {
-        size_t cap = std::max(default_block_size, align_up_size(min_size, 64 * 1024));
+        size_t cap = std::max(next_block_size, align_up_size(min_size, 64 * 1024));
+        next_block_size = std::min<size_t>(next_block_size * 2, 4 * 1024 * 1024);
         void* p = VirtualAlloc(nullptr, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!p) std::abort();
         blocks.push_back({ p, cap });
@@ -502,9 +501,6 @@ struct Arena {
         return static_cast<wchar_t*>(alloc_bytes(len * sizeof(wchar_t), alignof(wchar_t)));
     }
 };
-
-static FastMutex g_arena_mtx;
-static std::vector<std::unique_ptr<Arena>> g_arenas;
 
 // ================================================================
 // Collision-safe FNV tables
@@ -656,80 +652,54 @@ static bool is_known_binary_ext(const char* ext_lower, size_t len) {
 // Lang / binary detect
 // ================================================================
 
-static bool get_ext_lower_from_wfilename(const wchar_t* filename, char* out, size_t cap, size_t& out_len) {
-    out_len = 0;
-    const wchar_t* dot = nullptr;
-    for (const wchar_t* p = filename; *p; ++p)
-        if (*p == L'.') dot = p;
-    if (!dot) return false;
+static bool is_known_binary(const char* name, size_t length) {
+    size_t start = length;
+    while (start && name[start - 1] != '.') --start;
+    if (start == 0) return false;
+    --start;
 
-    size_t len = std::wcslen(dot);
-    if (len == 0 || len >= cap) return false;
-
-    for (size_t i = 0; i < len; ++i) {
-        wchar_t c = dot[i];
-        if (c > 127) return false;
-        if (c >= L'A' && c <= L'Z') c |= 0x20;
-        out[i] = static_cast<char>(c);
-    }
-    out[len] = '\0';
-    out_len = len;
-    return true;
-}
-
-static bool is_known_binary(const wchar_t* filename) {
-    char ext_lower[32];
-    size_t ext_len = 0;
-    if (!get_ext_lower_from_wfilename(filename, ext_lower, sizeof(ext_lower), ext_len))
-        return false;
-    return is_known_binary_ext(ext_lower, ext_len);
+    char ext[32];
+    size_t len = length - start;
+    if (len >= sizeof(ext)) return false;
+    std::memcpy(ext, name + start, len);
+    ascii_lower_inplace(ext, len);
+    ext[len] = '\0';
+    return is_known_binary_ext(ext, len);
 }
 
 static const char* detect_lang_from_path(const char* rel_path, size_t rel_len) {
-    const char* fname = rel_path;
-    for (size_t i = rel_len; i > 0; --i) {
-        if (rel_path[i - 1] == '/') {
-            fname = rel_path + i;
-            break;
-        }
+    // Ordinary extensions only need a backwards scan over the suffix.
+    size_t start = rel_len;
+    while (start && rel_path[start - 1] != '.' && rel_path[start - 1] != '/') --start;
+    if (!start || rel_path[start - 1] == '/') {
+        const char* name = rel_path + start;
+        const size_t len = rel_len - start;
+        if (len == 10 && ascii_ieq(name, "dockerfile", len)) return "dockerfile";
+        if (len == 8 && ascii_ieq(name, "makefile", len)) return "makefile";
+        if (len == 11 && ascii_ieq(name, "jenkinsfile", len)) return "groovy";
+        if (len == 11 && ascii_ieq(name, "vagrantfile", len)) return "ruby";
+        return "text";
     }
 
-    size_t fname_len = rel_len - static_cast<size_t>(fname - rel_path);
-    if (fname_len < 128) {
-        char lower_name[128];
-        for (size_t i = 0; i < fname_len; ++i) {
-            unsigned char c = static_cast<unsigned char>(fname[i]);
-            if (c >= 'A' && c <= 'Z') c |= 0x20;
-            lower_name[i] = static_cast<char>(c);
-        }
-        lower_name[fname_len] = '\0';
+    const size_t dot = start - 1;
+    const size_t len = rel_len - dot;
+    char ext[32];
+    if (len >= sizeof(ext)) return "text";
+    std::memcpy(ext, rel_path + dot, len);
+    ascii_lower_inplace(ext, len);
+    ext[len] = '\0';
 
-        if      (std::strcmp(lower_name, "dockerfile") == 0)     return "dockerfile";
-        else if (std::strcmp(lower_name, "makefile") == 0)       return "makefile";
-        else if (std::strcmp(lower_name, "cmakelists.txt") == 0) return "cmake";
-        else if (std::strcmp(lower_name, "jenkinsfile") == 0)    return "groovy";
-        else if (std::strcmp(lower_name, "vagrantfile") == 0)    return "ruby";
-        else if (std::strcmp(lower_name, ".gitignore") == 0)     return "gitignore";
-        else if (std::strcmp(lower_name, ".env") == 0)           return "bash";
-        else if (std::strcmp(lower_name, ".editorconfig") == 0)  return "ini";
-        else if (std::strcmp(lower_name, ".prettierrc") == 0)    return "json";
-        else if (std::strcmp(lower_name, ".eslintrc") == 0)      return "json";
-        else if (std::strcmp(lower_name, "package.json") == 0)   return "json";
-        else if (std::strcmp(lower_name, "tsconfig.json") == 0)  return "json";
+    if (dot == 0 || rel_path[dot - 1] == '/') {
+        if (std::strcmp(ext, ".gitignore") == 0) return "gitignore";
+        if (std::strcmp(ext, ".env") == 0) return "bash";
+        if (std::strcmp(ext, ".editorconfig") == 0) return "ini";
+        if (std::strcmp(ext, ".prettierrc") == 0 || std::strcmp(ext, ".eslintrc") == 0) return "json";
+    } else if (len == 4 && std::strcmp(ext, ".txt") == 0 && dot >= 10 &&
+               (dot == 10 || rel_path[dot - 11] == '/') &&
+               ascii_ieq(rel_path + dot - 10, "cmakelists", 10)) {
+        return "cmake";
     }
-
-    const char* dot = nullptr;
-    for (const char* p = fname; *p; ++p)
-        if (*p == '.') dot = p;
-    if (!dot) return "text";
-
-    size_t ext_len = static_cast<size_t>((fname + fname_len) - dot);
-    char ext_lower[32];
-    if (ext_len == 0 || ext_len >= sizeof(ext_lower)) return "text";
-    std::memcpy(ext_lower, dot, ext_len);
-    ext_lower[ext_len] = '\0';
-    ascii_lower_inplace(ext_lower, ext_len);
-    return lookup_lang(ext_lower, ext_len);
+    return lookup_lang(ext, len);
 }
 
 // ================================================================
@@ -811,14 +781,17 @@ struct FileEntry {
     bool           known_binary = false;
 };
 
-struct DirTask {
-    HANDLE      handle = nullptr;      // open dir handle (FILE_LIST_DIRECTORY)
-    const char* rel = nullptr;
-    size_t      rel_len = 0;
+// Child relative paths end in '/'. Every descendant then compares as one
+// contiguous range against the other entries in the same directory.
+struct Directory {
+    HANDLE parent;
+    const wchar_t* name;
+    const char* rel;
+    uint32_t rel_len;
+    uint16_t name_len;
+    std::vector<FileEntry> files;
+    std::vector<Directory> children;
 };
-
-static_assert(std::is_trivially_copyable<FileEntry>::value, "FileEntry must be trivially copyable");
-static_assert(std::is_trivially_copyable<DirTask>::value, "DirTask must be trivially copyable");
 
 // ================================================================
 // Skip filters
@@ -862,57 +835,163 @@ static bool should_skip_dir_name(const wchar_t* name) {
 struct DirQueue {
     FastMutex mtx;
     FastCondVar cv;
-    std::vector<DirTask> dirs;
+    std::vector<Directory*> pending;
     size_t outstanding = 0;
-    bool done = false;
 
-    void push_root(HANDLE h, const char* rel_p, size_t rel_l) {
-        dirs.push_back({ h, rel_p, rel_l });
-        outstanding = 1;
+    Directory* pop() {
+        MutexGuard guard(mtx);
+        while (pending.empty() && outstanding) cv.wait(mtx);
+        if (pending.empty()) return nullptr;
+        Directory* dir = pending.back();
+        pending.pop_back();
+        return dir;
     }
 
-    bool pop_batch(std::vector<DirTask>& out, size_t max_take) {
-        MutexGuard lk(mtx);
-        while (!done && dirs.empty()) cv.wait(mtx);
-        if (dirs.empty()) return false;
-
-        size_t take = std::min(max_take, dirs.size());
-        size_t base = dirs.size() - take;
-        out.resize(take);
-        std::memcpy(out.data(), dirs.data() + base, take * sizeof(DirTask));
-        dirs.resize(base);
-        return true;
-    }
-
-    void push_batch(std::vector<DirTask>& batch) {
-        if (batch.empty()) return;
-        size_t n = batch.size();
+    void finish(Directory& dir) {
+        bool wake_all;
         {
-            MutexGuard lk(mtx);
-            size_t base = dirs.size();
-            dirs.resize(base + n);
-            std::memcpy(dirs.data() + base, batch.data(), n * sizeof(DirTask));
-            outstanding += n;
+            MutexGuard guard(mtx);
+            --outstanding;
+            for (auto& child : dir.children) pending.push_back(&child);
+            outstanding += dir.children.size();
+            wake_all = !outstanding || dir.children.size() > 1;
         }
-        batch.clear();
-        if (n > 1) cv.notify_all();
-        else       cv.notify_one();
-    }
-
-    void task_done(size_t count) {
-        bool signal_done = false;
-        {
-            MutexGuard lk(mtx);
-            if (outstanding >= count) outstanding -= count;
-            else outstanding = 0;
-            if (outstanding == 0 && dirs.empty()) {
-                done = true;
-                signal_done = true;
-            }
-        }
-        if (signal_done) cv.notify_all();
+        if (wake_all) cv.notify_all();
+        else if (!dir.children.empty()) cv.notify_one();
     }
 };
+
+struct EnumScratch {
+    Arena arena;
+    std::unique_ptr<char[]> buffer;
+    size_t file_count = 0;
+};
+
+static void scan_directory(Directory& dir, EnumScratch& scratch, uint64_t exclude_id,
+                           const std::string& out_rel_lower) {
+    // The worker that consumes a child also opens it. A wide parent can
+    // hand off all its children without issuing any child open itself.
+    HANDLE h = dir.name ? nt_open_dir_for_list(dir.parent, dir.name, dir.name_len) : dir.parent;
+    if (h == INVALID_HANDLE_VALUE) return;
+    if (!scratch.buffer) scratch.buffer.reset(new char[ENUM_BUF_BYTES]);
+    char* buf = scratch.buffer.get();
+
+    bool use_ids = exclude_id && g_enum_use_ids.load(std::memory_order_relaxed);
+    bool first_query = true;
+    for (;;) {
+        NT_IO_STATUS_BLOCK iosb;
+        NTSTATUS st = NtQueryDirectoryFile(
+            h, nullptr, nullptr, nullptr, &iosb, buf, static_cast<ULONG>(ENUM_BUF_BYTES),
+            use_ids ? NT_FileIdFullDirectoryInformation : NT_FileDirectoryInformation,
+            FALSE, nullptr, FALSE);
+        if (!nt_success(st)) {
+            if (first_query && use_ids &&
+                (st == NT_STATUS_INVALID_INFO || st == NT_STATUS_INVALID_PARAMETER ||
+                 st == NT_STATUS_NOT_SUPPORTED)) {
+                use_ids = false;
+                g_enum_use_ids.store(false, std::memory_order_relaxed);
+                continue;
+            }
+            break;
+        }
+        first_query = false;
+
+        for (ULONG next = 0, offset = 0;; offset += next) {
+            const char* record = buf + offset;
+            auto* e = reinterpret_cast<const NtFileIdFullDirInfo*>(record);
+            next = e->NextEntryOffset;
+            const wchar_t* nm = use_ids ? e->FileName :
+                reinterpret_cast<const wchar_t*>(record + NT_DIR_INFO_BASIC_NAME_OFFSET);
+            const size_t name_len = e->FileNameLength / sizeof(wchar_t);
+            const bool is_dir = (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (name_len && name_len < 512 && !(e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                const uint64_t fid = use_ids ? static_cast<uint64_t>(e->FileId.QuadPart) : 0;
+                bool skip = !is_dir && exclude_id && fid == exclude_id;
+                if (is_dir) {
+                    wchar_t name[512];
+                    std::memcpy(name, nm, name_len * sizeof(wchar_t));
+                    name[name_len] = L'\0';
+                    skip = should_skip_dir_name(name);
+                }
+
+                char utf8[2048];
+                size_t utf8_len = 0;
+                if (!skip && wstr_to_utf8_fast(nm, name_len, utf8, sizeof(utf8), utf8_len)) {
+                    const size_t len = dir.rel_len + utf8_len;
+                    char* path = scratch.arena.alloc_char(len + (is_dir ? 2 : 1));
+                    std::memcpy(path, dir.rel, dir.rel_len);
+                    std::memcpy(path + dir.rel_len, utf8, utf8_len);
+                    if (is_dir) path[len] = '/';
+                    path[len + is_dir] = '\0';
+                    const bool is_output = !is_dir && !fid && len == out_rel_lower.size() &&
+                        ascii_ieq(path, out_rel_lower.data(), len);
+                    if (!is_output) {
+                        const uint64_t size = static_cast<uint64_t>(e->EndOfFile.QuadPart);
+                        bool binary = !is_dir && is_known_binary(utf8, utf8_len);
+                        // Known binaries and empty files need no subsequent open.
+                        wchar_t* name = nullptr;
+                        if (is_dir || (!binary && size)) {
+                            name = scratch.arena.alloc_wchar(name_len + 1);
+                            std::memcpy(name, nm, name_len * sizeof(wchar_t));
+                            name[name_len] = L'\0';
+                        }
+                        if (is_dir) {
+                            dir.children.push_back({h, name, path, static_cast<uint32_t>(len + 1),
+                                                    static_cast<uint16_t>(name_len), {}, {}});
+                        } else {
+                            dir.files.push_back({path, name, h, size, static_cast<uint32_t>(len),
+                                                 static_cast<uint16_t>(name_len), binary});
+                        }
+                    }
+                }
+            }
+            if (!next) break;
+        }
+    }
+    scratch.file_count += dir.files.size();
+
+    // Filesystems often return already ordered names; only sort when the
+    // actual UTF-8 byte ordering differs. The shared prefix is never compared.
+    const auto by_file_name = [&](const FileEntry& a, const FileEntry& b) {
+        return std::strcmp(a.rel_path + dir.rel_len, b.rel_path + dir.rel_len) < 0;
+    };
+    if (!std::is_sorted(dir.files.begin(), dir.files.end(), by_file_name))
+        std::sort(dir.files.begin(), dir.files.end(), by_file_name);
+    const auto by_dir_name = [&](const Directory& a, const Directory& b) {
+        return std::strcmp(a.rel + dir.rel_len, b.rel + dir.rel_len) < 0;
+    };
+    if (!std::is_sorted(dir.children.begin(), dir.children.end(), by_dir_name))
+        std::sort(dir.children.begin(), dir.children.end(), by_dir_name);
+}
+
+static std::vector<FileEntry> collect_files(Directory& root, size_t file_count) {
+    if (root.children.empty()) return std::move(root.files);
+    std::vector<FileEntry> files;
+    files.reserve(file_count);
+
+    // Emit contiguous file runs between child subtrees. An explicit stack
+    // also handles deep repositories without consuming the thread stack.
+    struct Cursor { Directory* dir; size_t file; size_t child; };
+    std::vector<Cursor> stack{{&root, 0, 0}};
+    while (!stack.empty()) {
+        Cursor& cur = stack.back();
+        Directory& dir = *cur.dir;
+        auto first = dir.files.begin() + cur.file;
+        if (cur.child == dir.children.size()) {
+            files.insert(files.end(), first, dir.files.end());
+            stack.pop_back();
+        } else {
+            Directory& child = dir.children[cur.child++];
+            const char* child_key = child.rel + dir.rel_len;  // includes the final '/'
+            while (cur.file < dir.files.size() &&
+                   std::strcmp(dir.files[cur.file].rel_path + dir.rel_len, child_key) < 0)
+                ++cur.file;
+            files.insert(files.end(), first, dir.files.begin() + cur.file);
+            stack.push_back({&child, 0, 0});
+        }
+    }
+    return files;
+}
 
 // ================================================================
 // File list modes
@@ -1047,13 +1126,13 @@ static std::string build_repo_header(const std::wstring& root_abs,
     normalize_slashes(root_utf8);
 
     size_t file_list_bytes = 0;
-    for (const auto& f : files)
-        file_list_bytes += 2 + f.rel_len + 1;
-
-    bool include_file_list = false;
-    if (mode == FILE_LIST_FULL) include_file_list = true;
-    else if (mode == FILE_LIST_NONE) include_file_list = false;
-    else include_file_list = (files.size() <= 20000 && file_list_bytes <= 8 * 1024 * 1024);
+    bool include_file_list = mode == FILE_LIST_FULL ||
+                             (mode == FILE_LIST_AUTO && files.size() <= 20000);
+    if (include_file_list) {
+        for (const auto& f : files) file_list_bytes += size_t(f.rel_len) + 3;
+        if (mode == FILE_LIST_AUTO && file_list_bytes > 8 * 1024 * 1024)
+            include_file_list = false;
+    }
 
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -1061,11 +1140,8 @@ static std::string build_repo_header(const std::wstring& root_abs,
     char line[256];
     int n = std::snprintf(
         line, sizeof(line),
-        "# Repository Snapshot\n\n"
-        "Root: %s\n"
-        "Generated: %04u-%02u-%02u %02u:%02u:%02u\n\n"
+        "\nGenerated: %04u-%02u-%02u %02u:%02u:%02u\n\n"
         "Total files: %zu\n\n",
-        root_utf8.c_str(),
         static_cast<unsigned>(st.wYear),
         static_cast<unsigned>(st.wMonth),
         static_cast<unsigned>(st.wDay),
@@ -1075,7 +1151,10 @@ static std::string build_repo_header(const std::wstring& root_abs,
         files.size());
 
     std::string out;
-    out.reserve(static_cast<size_t>(n) + (include_file_list ? (16 + file_list_bytes) : 128));
+    out.reserve(root_utf8.size() + static_cast<size_t>(n) +
+                (include_file_list ? (64 + file_list_bytes) : 128));
+    out += "# Repository Snapshot\n\nRoot: ";
+    out += root_utf8;
     out.append(line, static_cast<size_t>(n));
     out += "## File List\n\n";
 
@@ -1321,23 +1400,19 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
                                 HANDLE ev_a, HANDLE ev_b) {
     const char* lang = detect_lang_from_path(fe.rel_path, fe.rel_len);
 
-    if (!write_all(hOut, "## File: ", 9)) return false;
-    if (!write_all(hOut, fe.rel_path, fe.rel_len)) return false;
-    if (!write_all(hOut, "\n\n", 2)) return false;
-    if (!write_all(hOut, FENCE, FENCE_LEN)) return false;
-    if (!write_all(hOut, lang, std::strlen(lang))) return false;
-    if (!write_all(hOut, "\n", 1)) return false;
+    std::string prefix(9 + size_t(fe.rel_len) + 2 + FENCE_LEN + std::strlen(lang) + 1, '\0');
+    append_file_prefix(prefix.data(), fe, lang);
+    if (!write_all(hOut, prefix.data(), prefix.size())) return false;
 
     // Async handle: double-buffered overlapped reads hide read latency
     // behind output writes.
     HANDLE h = nt_open_file_for_read(fe.parent, fe.name, fe.name_len, true);
 
     if (h == INVALID_HANDLE_VALUE) {
-        static constexpr char unreadable[] = "_Unable to read file._\n";
-        if (!write_all(hOut, unreadable, sizeof(unreadable) - 1)) return false;
-        if (!write_all(hOut, FENCE, FENCE_LEN)) return false;
-        if (!write_all(hOut, "\n\n", 2)) return false;
-        return true;
+        prefix.assign("_Unable to read file._\n");
+        prefix.append(FENCE, FENCE_LEN);
+        prefix += "\n\n";
+        return write_all(hOut, prefix.data(), prefix.size());
     }
 
     bool wrote_any = false;
@@ -1375,13 +1450,15 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
     while (!failed && write_left > 0 && inflight[cur] > 0) {
         DWORD got = 0;
         BOOL ok = GetOverlappedResult(h, &ovs[cur], &got, TRUE);
+        const DWORD requested = inflight[cur];
         inflight[cur] = 0;
         if (!ok || got == 0) {
             failed = true;
             break;
         }
 
-        issue(cur ^ 1); // overlap the next read with this write
+        // Only advance to the next offset after receiving this whole range.
+        failed = got < requested || !issue(cur ^ 1);
 
         if (!write_all(hOut, bufs[cur], got)) {
             out_error = true;
@@ -1408,18 +1485,12 @@ static bool write_streamed_file(HANDLE hOut, const FileEntry& fe,
     if (out_error) return false;
     if (write_left > 0) failed = true;
 
-    if (!wrote_any || last != '\n') {
-        if (!write_all(hOut, "\n", 1)) return false;
-    }
-
-    if (failed) {
-        static constexpr char partial[] = "_Unable to read file completely._\n";
-        if (!write_all(hOut, partial, sizeof(partial) - 1)) return false;
-    }
-
-    if (!write_all(hOut, FENCE, FENCE_LEN)) return false;
-    if (!write_all(hOut, "\n\n", 2)) return false;
-    return true;
+    prefix.clear();
+    if (!wrote_any || last != '\n') prefix += '\n';
+    if (failed) prefix += "_Unable to read file completely._\n";
+    prefix.append(FENCE, FENCE_LEN);
+    prefix += "\n\n";
+    return write_all(hOut, prefix.data(), prefix.size());
 }
 
 // ================================================================
@@ -1573,194 +1644,38 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     }
 
-    // Phase 1: enumerate with per-thread file vectors
-    DirQueue dir_queue;
-    std::vector<std::vector<FileEntry>> thread_files(enum_threads);
-    for (auto& v : thread_files) v.reserve(16384);
+    Directory root{root_dir, nullptr, "", 0, 0, {}, {}};
+    std::vector<EnumScratch> enum_scratch(enum_threads);
 
-    auto root_arena = std::make_unique<Arena>();
-    char* root_rel_p = root_arena->alloc_char(1);
-    root_rel_p[0] = '\0';
-    dir_queue.push_root(root_dir, root_rel_p, 0);
-    g_arenas.push_back(std::move(root_arena));
-
-    {
-        std::vector<std::thread> workers;
-        workers.reserve(enum_threads);
-
-        for (unsigned tid = 0; tid < enum_threads; ++tid) {
-            workers.emplace_back([&, tid]() {
-                auto arena = std::make_unique<Arena>();
-                std::vector<FileEntry>& local_files = thread_files[tid];
-                std::vector<DirTask> work_batch;
-                std::vector<DirTask> local_dirs;
-                work_batch.reserve(DIR_POP_BATCH);
-                local_dirs.reserve(DIR_PUSH_BATCH);
-
-                char* enum_buf = static_cast<char*>(
-                    VirtualAlloc(nullptr, ENUM_BUF_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-                if (!enum_buf) std::abort();
-
-                wchar_t name_buf[512];
-
-                for (;;) {
-                    work_batch.clear();
-                    if (!dir_queue.pop_batch(work_batch, DIR_POP_BATCH))
-                        break;
-
-                    for (const DirTask& task : work_batch) {
-                        bool first_query = true;
-
-                        for (;;) {
-                            bool use_ids = g_enum_use_ids.load(std::memory_order_relaxed);
-                            NT_IO_STATUS_BLOCK iosb;
-                            NTSTATUS st = NtQueryDirectoryFile(
-                                task.handle, nullptr, nullptr, nullptr, &iosb,
-                                enum_buf, static_cast<ULONG>(ENUM_BUF_BYTES),
-                                use_ids ? NT_FileIdFullDirectoryInformation
-                                        : NT_FileDirectoryInformation,
-                                FALSE, nullptr, FALSE);
-
-                            if (!nt_success(st)) {
-                                if (first_query && use_ids &&
-                                    (st == NT_STATUS_INVALID_INFO ||
-                                     st == NT_STATUS_INVALID_PARAMETER ||
-                                     st == NT_STATUS_NOT_SUPPORTED)) {
-                                    g_enum_use_ids.store(false, std::memory_order_relaxed);
-                                    continue; // retry with the basic info class
-                                }
-                                break; // NT_STATUS_NO_MORE_FILES or hard error
-                            }
-                            first_query = false;
-
-                            for (char* p = enum_buf;;) {
-                                auto* e = reinterpret_cast<NtFileIdFullDirInfo*>(p);
-                                const ULONG next = e->NextEntryOffset;
-                                const wchar_t* nm = use_ids
-                                    ? e->FileName
-                                    : reinterpret_cast<const wchar_t*>(p + NT_DIR_INFO_BASIC_NAME_OFFSET);
-                                const size_t name_w_len = e->FileNameLength / sizeof(wchar_t);
-
-                                const bool is_dot =
-                                    (name_w_len == 1 && nm[0] == L'.') ||
-                                    (name_w_len == 2 && nm[0] == L'.' && nm[1] == L'.');
-
-                                if (!is_dot && name_w_len > 0 && name_w_len < 512 &&
-                                    !(e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-
-                                    std::memcpy(name_buf, nm, name_w_len * sizeof(wchar_t));
-                                    name_buf[name_w_len] = L'\0';
-
-                                    char name_u8[2048];
-                                    size_t name_u8_len = 0;
-
-                                    if (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                                        if (!should_skip_dir_name(name_buf) &&
-                                            wstr_to_utf8_fast(name_buf, name_w_len, name_u8, sizeof(name_u8) - 1, name_u8_len)) {
-
-                                            HANDLE child = nt_open_dir_for_list(task.handle, name_buf, name_w_len);
-                                            if (child != INVALID_HANDLE_VALUE) {
-                                                size_t sub_rel_len = task.rel_len ? (task.rel_len + 1 + name_u8_len) : name_u8_len;
-                                                char* sub_rel = arena->alloc_char(sub_rel_len + 1);
-                                                if (task.rel_len) {
-                                                    std::memcpy(sub_rel, task.rel, task.rel_len);
-                                                    sub_rel[task.rel_len] = '/';
-                                                    std::memcpy(sub_rel + task.rel_len + 1, name_u8, name_u8_len);
-                                                } else {
-                                                    std::memcpy(sub_rel, name_u8, name_u8_len);
-                                                }
-                                                sub_rel[sub_rel_len] = '\0';
-
-                                                local_dirs.push_back({ child, sub_rel, sub_rel_len });
-                                                if (local_dirs.size() >= DIR_PUSH_BATCH)
-                                                    dir_queue.push_batch(local_dirs);
-                                            }
-                                        }
-                                    } else {
-                                        uint64_t fid = use_ids ? static_cast<uint64_t>(e->FileId.QuadPart) : 0;
-
-                                        if ((exclude_id == 0 || fid != exclude_id) &&
-                                            wstr_to_utf8_fast(name_buf, name_w_len, name_u8, sizeof(name_u8) - 1, name_u8_len)) {
-
-                                            size_t sub_rel_len = task.rel_len ? (task.rel_len + 1 + name_u8_len) : name_u8_len;
-                                            char* sub_rel = arena->alloc_char(sub_rel_len + 1);
-                                            if (task.rel_len) {
-                                                std::memcpy(sub_rel, task.rel, task.rel_len);
-                                                sub_rel[task.rel_len] = '/';
-                                                std::memcpy(sub_rel + task.rel_len + 1, name_u8, name_u8_len);
-                                            } else {
-                                                std::memcpy(sub_rel, name_u8, name_u8_len);
-                                            }
-                                            sub_rel[sub_rel_len] = '\0';
-
-                                            bool excluded_by_path =
-                                                fid == 0 && !out_rel_lower.empty() &&
-                                                sub_rel_len == out_rel_lower.size() &&
-                                                ascii_ieq(sub_rel, out_rel_lower.data(), sub_rel_len);
-
-                                            if (!excluded_by_path) {
-                                                wchar_t* name_a = arena->alloc_wchar(name_w_len + 1);
-                                                std::memcpy(name_a, name_buf, (name_w_len + 1) * sizeof(wchar_t));
-
-                                                local_files.push_back({
-                                                    sub_rel,
-                                                    name_a,
-                                                    task.handle,
-                                                    static_cast<uint64_t>(e->EndOfFile.QuadPart),
-                                                    static_cast<uint32_t>(sub_rel_len),
-                                                    static_cast<uint16_t>(name_w_len),
-                                                    is_known_binary(name_buf)
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (next == 0) break;
-                                p += next;
-                            }
-                        }
-                    }
-
-                    dir_queue.push_batch(local_dirs);
-                    dir_queue.task_done(work_batch.size());
-                }
-
-                dir_queue.push_batch(local_dirs);
-                VirtualFree(enum_buf, 0, MEM_RELEASE);
-                MutexGuard lk(g_arena_mtx);
-                g_arenas.push_back(std::move(arena));
-            });
-        }
-
-        for (auto& w : workers) w.join();
+    // A flat tree or single-child chain never needs a thread pool. Start
+    // parallel traversal at the first branch, keeping the caller as a worker.
+    Directory* branch = &root;
+    for (;;) {
+        scan_directory(*branch, enum_scratch[0], exclude_id, out_rel_lower);
+        if (branch->children.size() != 1) break;
+        branch = &branch->children.front();
     }
+    if (!branch->children.empty()) {
+        DirQueue queue;
+        for (auto& child : branch->children) queue.pending.push_back(&child);
+        queue.outstanding = queue.pending.size();
 
+        auto consume = [&](unsigned tid) {
+            while (Directory* dir = queue.pop()) {
+                scan_directory(*dir, enum_scratch[tid], exclude_id, out_rel_lower);
+                queue.finish(*dir);
+            }
+        };
+        std::vector<std::thread> workers;
+        for (unsigned tid = 1; tid < enum_threads; ++tid) workers.emplace_back(consume, tid);
+        consume(0);
+        for (auto& worker : workers) worker.join();
+    }
     QueryPerformanceCounter(&p1);
 
     size_t total_files = 0;
-    for (const auto& v : thread_files) total_files += v.size();
-
-    std::vector<FileEntry> files;
-    files.reserve(total_files);
-    for (const auto& v : thread_files)
-        files.insert(files.end(), v.begin(), v.end());
-
-    // Index sort to reduce bandwidth during compare-heavy sort
-    std::vector<uint32_t> order(files.size());
-    for (uint32_t i = 0; i < static_cast<uint32_t>(order.size()); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-        const FileEntry& fa = files[a];
-        const FileEntry& fb = files[b];
-        size_t min_len = (fa.rel_len < fb.rel_len) ? fa.rel_len : fb.rel_len;
-        int cmp = std::memcmp(fa.rel_path, fb.rel_path, min_len);
-        return (cmp != 0) ? (cmp < 0) : (fa.rel_len < fb.rel_len);
-    });
-
-    std::vector<FileEntry> sorted_files;
-    sorted_files.reserve(files.size());
-    for (uint32_t idx : order) sorted_files.push_back(files[idx]);
-    files.swap(sorted_files);
+    for (const auto& scratch : enum_scratch) total_files += scratch.file_count;
+    std::vector<FileEntry> files = collect_files(root, total_files);
 
     std::string header = build_repo_header(root_abs, files, file_list_mode);
     if (!write_all(hOut, header.data(), header.size())) {
