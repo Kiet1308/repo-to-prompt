@@ -18,6 +18,7 @@ reparse-point output is rejected. Restart to explicitly rescan.
 import argparse
 from contextlib import ExitStack
 import ctypes
+from functools import lru_cache
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
@@ -48,11 +49,13 @@ class Overlapped(ctypes.Structure):
                 ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE)]
 
 
+@lru_cache(maxsize=1)
 def windows_api():
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     d, h, p, b = wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p, wintypes.BOOL
     specs = {
         "CreateFileW": (h, [wintypes.LPCWSTR, d, d, p, d, d, h]),
+        "ReplaceFileW": (b, [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, d, p, p]),
         "CreateEventW": (h, [p, b, b, wintypes.LPCWSTR]),
         "ReadDirectoryChangesW": (b, [h, p, d, b, d, ctypes.POINTER(d), ctypes.POINTER(Overlapped), p]),
         "GetOverlappedResult": (b, [h, ctypes.POINTER(Overlapped), ctypes.POINTER(d), b]),
@@ -384,8 +387,17 @@ def publish_file(tmp, output):
     while True:
         check_output(output)
         try:
-            os.replace(tmp, output)
+            if output.exists():
+                # Preserve the existing destination's ACL and attributes.
+                if not windows_api().ReplaceFileW(str(output), str(tmp), None, 0, None, None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            else:
+                # On Windows rename fails if another writer just created the target.
+                os.rename(tmp, output)
             return
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise
         except PermissionError as exc:
             if getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
                 raise

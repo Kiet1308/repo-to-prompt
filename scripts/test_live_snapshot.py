@@ -66,6 +66,8 @@ def verify(binary, script, root, work, large=False):
         full = ref()
         assert digest(output)==digest(reference)
         print(f"Working watch CLI initial launch and first complete export {initial:.3f} ms, full one-shot {full:.3f} ms",flush=True)
+        stream = Path(str(output) + ":r2p-test")
+        stream.write_bytes(b"metadata")
         samples, references = [], []
         for i in range(6 if large else 24):
             f = root/"pkg00"/f"file{i % 4 * 64:04}.cpp"
@@ -77,6 +79,7 @@ def verify(binary, script, root, work, large=False):
         a,b=median(references),median(samples)
         print(f"Working watch CLI: source closed -> full snapshot published {b:.3f} ms; full CLI {a:.3f} ms; "
               f"{a/b:.2f}x; {len(samples)} measured, {output.stat().st_size:,} output bytes",flush=True)
+        assert stream.read_bytes() == b"metadata", "destination stream was lost on replacement"
         if large:
             return
         f=root/"pkg00"/"file0000.cpp"
