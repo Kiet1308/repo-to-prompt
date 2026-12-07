@@ -62,11 +62,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/benchmark.py comparison-build/dist/r2p.exe build/dist/r2p.exe --root comparison-base --runs 9 --profile
 
+      - name: Test live publication and ready workers
+        shell: pwsh
+        run: |
+          python scripts/test_live_snapshot.py build/dist/r2p.exe scripts/live_snapshot.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/test_ready_worker.py build/dist/r2p.exe scripts/ready_worker.py
+
       - name: Prepare distributable
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build/dist/r2p.exe dist/r2p.exe -Force
+          Copy-Item scripts/live_snapshot.py,scripts/ready_worker.py dist/ -Force
           $stream = [System.IO.File]::OpenRead("dist/r2p.exe")
           try {
             $sha256 = [System.Security.Cryptography.SHA256]::Create()
@@ -90,6 +98,8 @@ jobs:
           path: |
             dist/r2p.exe
             dist/r2p.exe.sha256
+            dist/live_snapshot.py
+            dist/ready_worker.py
 
       - name: Publish GitHub release assets
         if: startsWith(github.ref, 'refs/tags/')
