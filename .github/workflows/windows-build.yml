@@ -57,7 +57,10 @@ jobs:
       - name: Compare snapshot output and report wall time
         if: github.event_name == 'pull_request'
         shell: pwsh
-        run: python scripts/benchmark.py comparison-build/dist/r2p.exe build/dist/r2p.exe --runs 5
+        run: |
+          python scripts/benchmark.py comparison-build/dist/r2p.exe build/dist/r2p.exe --runs 9 --profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/benchmark.py comparison-build/dist/r2p.exe build/dist/r2p.exe --root comparison-base --runs 9 --profile
 
       - name: Prepare distributable
         shell: pwsh

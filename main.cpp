@@ -24,27 +24,11 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <type_traits>
 #include <vector>
 
-// r2p_ultra_v11.cpp
-//
-// v11 syscall-minimal hybrid (on top of the v10 design):
-//  - NT-native enumeration: NtQueryDirectoryFile with 256KB buffers and
-//    FileIdFullDirectoryInformation (sizes + file IDs come with the names)
-//  - Relative opens: every file/subdirectory opens via NtOpenFile with
-//    RootDirectory = its parent's kept-open handle, skipping full path
-//    parsing in the object manager (the dominant kernel cost per file)
-//  - No absolute paths stored at all — less CPU, far less metadata memory
-//  - Output file excluded by file ID instead of path comparison
-//  - Overlapped double-buffered streaming for huge files
-//  - Per-thread metadata arenas
-//  - Batch directory stealing for lower scheduler contention
-//  - Lock-free handoff for ordered writer using atomic::wait/notify
-//  - Per-worker LFH heaps for payloads
-//  - Direct-small-file path, buffered-medium path, streamed-large-file path
-//  - Header auto-omits giant file list for large repos
-//  - Collision-safe ext/lang tables
+// Windows x64 repository snapshotter. Directory workers sort UTF-8 basenames
+// as they enumerate. The writer merges the resulting subtrees in path order
+// and consumes bounded batches of formatted files. Large inputs are streamed.
 
 // ================================================================
 // Constants
@@ -774,7 +758,7 @@ static bool has_null_byte(const char* buf, size_t len) {
 
 struct FileEntry {
     const char*    rel_path = nullptr; // UTF-8, arena-owned
-    const wchar_t* name = nullptr;     // filename only, arena-owned, null-terminated
+    const wchar_t* name = nullptr;     // arena-owned; absent when no file open is needed
     HANDLE         parent = nullptr;   // open directory handle (owned by the run)
     uint64_t       size = 0;
     uint32_t       rel_len = 0;
@@ -1031,9 +1015,13 @@ static std::vector<WorkBatch> make_batches(const std::vector<FileEntry>& files,
 
     std::vector<WorkBatch> batches;
     io_batches = 0;
+    auto needs_own_batch = [stream_threshold](const FileEntry& f) {
+        return !f.known_binary && f.size > PROBE_BYTES &&
+               (f.size > DIRECT_READ_LIMIT || f.size >= stream_threshold);
+    };
     for (size_t i = 0; i < files.size();) {
         const FileEntry& first = files[i];
-        if (!first.known_binary && first.size > DIRECT_READ_LIMIT) {
+        if (needs_own_batch(first)) {
             size_t cap = first.size >= stream_threshold ? 0 :
                          static_cast<size_t>(first.size) + first.rel_len + framing;
             batches.push_back({i, i + 1, cap, false, true});
@@ -1045,7 +1033,7 @@ static std::vector<WorkBatch> make_batches(const std::vector<FileEntry>& files,
         WorkBatch batch{i, i, 0, true, false};
         do {
             const FileEntry& file = files[i];
-            if (!file.known_binary && file.size > DIRECT_READ_LIMIT) break;
+            if (needs_own_batch(file)) break;
             size_t body = file.known_binary ? 0 : static_cast<size_t>(file.size);
             size_t cap = body + file.rel_len + framing;
             if (i > batch.begin && batch.capacity + cap > BATCH_BYTES) break;
@@ -1107,7 +1095,7 @@ enum SlotKind : uint8_t {
 };
 
 struct alignas(64) ResultSlot {
-    std::atomic<uint8_t> state{SLOT_PENDING};
+    std::atomic<SlotKind> state{SLOT_PENDING};
     AllocKind alloc_kind = ALLOC_NONE;
     char* data = nullptr;
     size_t size = 0;
@@ -1271,7 +1259,12 @@ static size_t append_small_file(char* out, const FileEntry& fe) {
     DWORD got = 0;
     bool ok = ReadFile(h, body, want, &got, nullptr) != 0 && got != 0;
     DWORD probe = std::min<DWORD>(want, static_cast<DWORD>(PROBE_BYTES));
-    if (ok && got < probe) {
+    if (!ok && want > probe) {
+        // An error outside the probe must not hide a readable binary signature.
+        LARGE_INTEGER start{};
+        ok = SetFilePointerEx(h, start, nullptr, FILE_BEGIN) && read_exact(h, body, probe);
+        got = probe;
+    } else if (ok && got < probe) {
         ok = read_exact(h, body + got, probe - got);
         got = probe;
     }
@@ -1697,8 +1690,11 @@ int wmain(int argc, wchar_t* argv[]) {
 
         ResultSlot& slot = slots[i];
         if (inline_worker) process_batch(files, batch, slot, writer_heap, inline_probe);
-        slot.state.wait(SLOT_PENDING, std::memory_order_acquire);
-        SlotKind kind = static_cast<SlotKind>(slot.state.load(std::memory_order_acquire));
+        auto kind = slot.state.load(std::memory_order_acquire);
+        if (kind == SLOT_PENDING) {
+            slot.state.wait(SLOT_PENDING, std::memory_order_acquire);
+            kind = slot.state.load(std::memory_order_acquire);
+        }
         const FileEntry& first = files[batch.begin];
         if (kind == SLOT_BUFFER) {
             if (slot.size <= SMALL_WRITE_COALESCE_LIMIT && slot.size <= write_cap) {

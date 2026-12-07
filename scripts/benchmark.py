@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 from statistics import median
@@ -10,6 +11,8 @@ import tempfile
 import time
 
 
+PROFILE = re.compile(rb"\[profile\] enum=([0-9.]+)ms sort\+header=([0-9.]+)ms "
+                     rb"process\+write=([0-9.]+)ms total=([0-9.]+)ms")
 TIMESTAMP = re.compile(rb"Generated: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d\n")
 
 
@@ -71,6 +74,10 @@ def snapshot_digest(path, expected_count):
 
 def compare(args, root, expected_count, output):
     times = [[], []]
+    phase_times = [[], []]
+    env = dict(os.environ)
+    if args.profile:
+        env["R2P_PROFILE"] = "1"
     reference = None
     for iteration in range(args.runs + 1):
         for index in ((0, 1) if iteration % 2 == 0 else (1, 0)):
@@ -80,8 +87,16 @@ def compare(args, root, expected_count, output):
             if args.threads:
                 cmd.extend(["--threads", str(args.threads)])
             start = time.perf_counter_ns()
-            subprocess.run(cmd, check=True, timeout=args.timeout, stdout=subprocess.DEVNULL)
+            result = subprocess.run(cmd, timeout=args.timeout, capture_output=True, env=env)
             elapsed = (time.perf_counter_ns() - start) / 1e6
+            if result.returncode:
+                raise RuntimeError(f"{exe} failed ({result.returncode}): {result.stderr!r}")
+            if args.profile:
+                match = PROFILE.search(result.stderr)
+                if not match:
+                    raise ValueError(f"Missing profile data from {exe}: {result.stderr!r}")
+                if iteration:
+                    phase_times[index].append(tuple(map(float, match.groups())))
             digest = snapshot_digest(output, expected_count)
             if reference is None:
                 reference = digest
@@ -92,6 +107,42 @@ def compare(args, root, expected_count, output):
     before, after = map(median, times)
     print(f"{root.name:<18} {before:12.2f} {after:12.2f} {before / after:8.2f}x", flush=True)
 
+    if args.profile:
+        for label, samples in zip(("baseline", "candidate"), phase_times):
+            enum, sort, write, total = map(median, zip(*samples))
+            print(f"  {label}: enum {enum:.1f}, sort+header {sort:.1f}, "
+                  f"process+write {write:.1f}, total {total:.1f} ms", flush=True)
+
+
+def check_cli(args, root):
+    root.mkdir()
+    for i in range(24):
+        (root / f"buf{i:02}.txt").write_bytes(b"source code\n" * 14000)
+    (root / "streamed.txt").write_bytes(b"S" * (2 * 1024**2 + 1))
+    (root / "empty.lua").touch()
+    (root / "blob").write_bytes(b"\0abc")
+    output = root / "snapshot.md"
+    output.touch()
+    os.link(output, root / "alias.md")
+
+    for threads in ("1", "8"):
+        for mode in ("--full-file-list", "--no-file-list"):
+            digests = []
+            for exe in (args.baseline, args.candidate):
+                subprocess.run([exe, "-r", root, "-o", output, "--threads", threads,
+                                "--inflight-mb", "1", "--stream-large-mb", "1", mode],
+                               stdout=subprocess.PIPE, check=True, timeout=args.timeout)
+                digests.append(snapshot_digest(output, 27))
+                data = output.read_bytes()
+                if b"## File: alias.md\n" in data or b"## File: snapshot.md\n" in data:
+                    raise ValueError(f"{exe} included the output in its snapshot")
+                if (b"- streamed.txt\n" in data) != (mode == "--full-file-list"):
+                    raise ValueError(f"{exe} did not honor {mode}")
+            if digests[0] != digests[1]:
+                raise ValueError(f"Snapshot mismatch with --threads {threads} {mode}")
+    print("CLI checks passed (1 MiB budget, streaming, file-list modes and output hard link).",
+          flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -101,6 +152,7 @@ def main():
     parser.add_argument("--runs", type=int, default=5, help="measured runs per executable")
     parser.add_argument("--timeout", type=int, default=120, help="seconds per invocation")
     parser.add_argument("--threads", type=int, help="r2p worker override for both executables")
+    parser.add_argument("--profile", action="store_true", help="also report internal phase medians")
     args = parser.parse_args()
     args.baseline, args.candidate = args.baseline.resolve(), args.candidate.resolve()
     if not all(p.is_file() for p in (args.baseline, args.candidate)):
@@ -113,6 +165,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="r2p-bench-") as tmp:
         base = Path(tmp).resolve()
         workloads = [(args.root.resolve(), None)] if args.root else create_workloads(base)
+        if not args.root:
+            check_cli(args, base / "cli")
         print(f"{'Workload':<18} {'Baseline ms':>12} {'Candidate ms':>12} {'Speedup':>9}", flush=True)
         for root, count in workloads:
             compare(args, root, count, base / "output.md")
