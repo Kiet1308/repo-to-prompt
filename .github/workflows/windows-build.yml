@@ -39,6 +39,26 @@ jobs:
         shell: msys2 {0}
         run: cmake --build build --config Release
 
+      - name: Check out the comparison revision
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: comparison-base
+          persist-credentials: false
+
+      - name: Build the comparison executable
+        if: github.event_name == 'pull_request'
+        shell: msys2 {0}
+        run: |
+          cmake -S comparison-base -B comparison-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build comparison-build --config Release
+
+      - name: Compare snapshot output and report wall time
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: python scripts/benchmark.py comparison-build/dist/r2p.exe build/dist/r2p.exe --runs 5
+
       - name: Prepare distributable
         shell: pwsh
         run: |
