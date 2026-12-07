@@ -51,13 +51,14 @@
 // ================================================================
 
 static constexpr size_t PROBE_BYTES                = 8192;
-static constexpr size_t WORK_CHUNK                 = 16;
+static constexpr size_t DIRECT_READ_LIMIT          = 64 * 1024;
+static constexpr size_t BATCH_BYTES                = 64 * 1024;
+static constexpr size_t BATCH_FILES                = 32;
 static constexpr size_t ENUM_BUF_BYTES             = 256 * 1024;
 static constexpr size_t WRITE_BUFFER_LIMIT         = 8 * 1024 * 1024;
 static constexpr size_t SMALL_WRITE_COALESCE_LIMIT = 64 * 1024;
 static constexpr size_t STREAM_IO_CHUNK            = 4 * 1024 * 1024;
 static constexpr size_t DEFAULT_STREAM_LARGE_MB    = 8;
-static constexpr int    HOT_SPIN_LIMIT             = 64;
 static constexpr char   FENCE[]                    = "~~~~~~~~~~~~~~~~";
 static constexpr size_t FENCE_LEN                  = sizeof(FENCE) - 1;
 
@@ -1007,83 +1008,114 @@ enum FileListMode : int {
 // Memory budget / slots / scratch
 // ================================================================
 
-// Byte budget for in-flight payloads.
-//
-// A worker whose file is at the head of the write order may always
-// proceed regardless of the budget — the ordered writer can only free
-// memory by consuming the head slot, so blocking the head worker on
-// budget held by out-of-order slots would deadlock the pipeline.
-// Waiters sleep on a version counter bumped by both releases and
-// head-of-line advances (the writer pokes after each drained run).
-class alignas(64) MemoryBudget {
-    std::atomic<size_t> used_{0};
-    std::atomic<uint32_t> version_{0};
-    size_t limit_ = 0;
+// Small neighbors share one reservation, allocation and publication. A file
+// that needs streaming or a large buffer gets its own position in the order.
+struct WorkBatch {
+    size_t begin;
+    size_t end;
+    size_t capacity;
+    bool metadata_only;
+    bool large;
+};
 
-    void bump() {
-        version_.fetch_add(1, std::memory_order_release);
-        version_.notify_all();
+static std::vector<WorkBatch> make_batches(const std::vector<FileEntry>& files,
+                                           size_t stream_threshold,
+                                           size_t& io_batches) {
+    // Include enough room for either text framing or the largest placeholder
+    // (including the 20 decimal digits of a uint64_t).
+    size_t longest_lang = sizeof("dockerfile") - 1; // longest special filename tag
+    for (const auto& entry : g_lang_table)
+        if (entry.lang) longest_lang = std::max(longest_lang, std::strlen(entry.lang));
+    const size_t framing = 11 + std::max(2 * FENCE_LEN + longest_lang + 4,
+                                         sizeof("_Binary file skipped ( bytes)._\n\n") - 1 + 20);
+
+    std::vector<WorkBatch> batches;
+    io_batches = 0;
+    for (size_t i = 0; i < files.size();) {
+        const FileEntry& first = files[i];
+        if (!first.known_binary && first.size > DIRECT_READ_LIMIT) {
+            size_t cap = first.size >= stream_threshold ? 0 :
+                         static_cast<size_t>(first.size) + first.rel_len + framing;
+            batches.push_back({i, i + 1, cap, false, true});
+            ++io_batches;
+            ++i;
+            continue;
+        }
+
+        WorkBatch batch{i, i, 0, true, false};
+        do {
+            const FileEntry& file = files[i];
+            if (!file.known_binary && file.size > DIRECT_READ_LIMIT) break;
+            size_t body = file.known_binary ? 0 : static_cast<size_t>(file.size);
+            size_t cap = body + file.rel_len + framing;
+            if (i > batch.begin && batch.capacity + cap > BATCH_BYTES) break;
+            batch.capacity += cap;
+            if (body) batch.metadata_only = false;
+            ++i;
+        } while (i < files.size() && i - batch.begin < BATCH_FILES);
+        batch.end = i;
+        // Extremely long paths can exceed the writer's coalescing buffer.
+        if (batch.capacity > WRITE_BUFFER_LIMIT) batch.metadata_only = false;
+        if (!batch.metadata_only) ++io_batches;
+        batches.push_back(batch);
     }
+    return batches;
+}
+
+// Admit batches and reserve their capacity in the same order as the writer.
+// No later worker can hold the memory needed to start an earlier batch.
+class BatchQueue {
+    const std::vector<WorkBatch>& batches_;
+    const size_t limit_;
+    FastMutex mutex_;
+    FastCondVar available_;
+    size_t next_ = 0;
+    size_t used_ = 0;
+    size_t waiting_ = 0;
 
 public:
-    explicit MemoryBudget(size_t bytes) : limit_(bytes) {}
+    BatchQueue(const std::vector<WorkBatch>& batches, size_t limit)
+        : batches_(batches), limit_(limit) {}
 
-    void acquire(size_t n, size_t idx, const std::atomic<size_t>& head) {
+    size_t claim() {
+        MutexGuard guard(mutex_);
         for (;;) {
-            uint32_t v = version_.load(std::memory_order_acquire);
-            size_t cur = used_.load(std::memory_order_relaxed);
-            bool bypass = head.load(std::memory_order_acquire) == idx;
-            if (cur + n <= limit_ || bypass || (cur == 0 && n > limit_)) {
-                if (used_.compare_exchange_weak(cur, cur + n, std::memory_order_acq_rel, std::memory_order_relaxed))
-                    return;
-                continue;
+            while (next_ < batches_.size() && batches_[next_].metadata_only) ++next_;
+            if (next_ == batches_.size()) return next_;
+            size_t cap = batches_[next_].capacity;
+            // A single oversized file can proceed with an otherwise empty budget.
+            if (used_ == 0 || cap <= limit_ - std::min(limit_, used_)) {
+                used_ += cap;
+                return next_++;
             }
-            version_.wait(v, std::memory_order_relaxed);
+            ++waiting_;
+            available_.wait(mutex_);
+            --waiting_;
         }
     }
 
-    void release(size_t n) {
-        used_.fetch_sub(n, std::memory_order_acq_rel);
-        bump();
+    void release(size_t cap) {
+        if (!cap) return;
+        MutexGuard guard(mutex_);
+        used_ -= cap;
+        if (waiting_) available_.notify_all();
     }
-
-    // Wake budget waiters so they can re-check head-of-line bypass.
-    void poke() { bump(); }
 };
 
 enum SlotKind : uint8_t {
-    SLOT_EMPTY  = 0,
-    SLOT_BUFFER = 1,
-    SLOT_STREAM = 2
+    SLOT_PENDING, SLOT_BUFFER, SLOT_STREAM, SLOT_BINARY, SLOT_UNREADABLE
 };
 
 struct alignas(64) ResultSlot {
-    std::atomic<uint8_t> ready{0};
-    uint8_t kind = SLOT_EMPTY;
-    uint8_t alloc_kind = ALLOC_NONE;
-    uint8_t _pad[6] = {0};
+    std::atomic<uint8_t> state{SLOT_PENDING};
+    AllocKind alloc_kind = ALLOC_NONE;
     char* data = nullptr;
     size_t size = 0;
-    size_t budget = 0;
     HANDLE heap = nullptr;
-};
-static_assert(sizeof(ResultSlot) == 64, "ResultSlot must fit one cache line");
 
-struct Scratch {
-    HANDLE heap;
-    char* ptr = nullptr;
-    size_t cap = 0;
-
-    explicit Scratch(HANDLE h) : heap(h) {}
-    ~Scratch() { if (ptr) heap_free(heap, ptr); }
-
-    char* ensure(size_t n) {
-        if (cap < n) {
-            if (ptr) heap_free(heap, ptr);
-            ptr = heap_alloc_or_abort(heap, n);
-            cap = n;
-        }
-        return ptr;
+    void publish(SlotKind kind) {
+        state.store(kind, std::memory_order_release);
+        state.notify_one();
     }
 };
 
@@ -1195,200 +1227,110 @@ static size_t append_file_prefix(char* out, const FileEntry& fe, const char* lan
     return pos;
 }
 
-static void publish_buffer(ResultSlot& slot,
-                           HANDLE heap,
-                           char* data,
-                           size_t size,
-                           size_t budget,
-                           AllocKind alloc_kind) {
-    slot.data = data;
-    slot.size = size;
-    slot.budget = budget;
-    slot.heap = heap;
-    slot.alloc_kind = static_cast<uint8_t>(alloc_kind);
-    slot.kind = SLOT_BUFFER;
-    slot.ready.store(1, std::memory_order_release);
-    slot.ready.notify_one();
+static size_t append_placeholder(char* out, const FileEntry& fe, SlotKind kind) {
+    std::memcpy(out, "## File: ", 9);
+    std::memcpy(out + 9, fe.rel_path, fe.rel_len);
+    char* p = out + 9 + fe.rel_len;
+    std::memcpy(p, "\n\n", 2);
+    p += 2;
+    if (kind == SLOT_BINARY) {
+        constexpr char prefix[] = "_Binary file skipped (";
+        constexpr char suffix[] = " bytes)._\n\n";
+        std::memcpy(p, prefix, sizeof(prefix) - 1);
+        p += sizeof(prefix) - 1;
+        p = std::to_chars(p, p + 20, fe.size).ptr;
+        std::memcpy(p, suffix, sizeof(suffix) - 1);
+        p += sizeof(suffix) - 1;
+    } else {
+        constexpr char message[] = "_Unable to read file._\n\n";
+        std::memcpy(p, message, sizeof(message) - 1);
+        p += sizeof(message) - 1;
+    }
+    return static_cast<size_t>(p - out);
 }
 
-static void publish_stream(ResultSlot& slot) {
-    slot.data = nullptr;
-    slot.size = 0;
-    slot.budget = 0;
-    slot.heap = nullptr;
-    slot.alloc_kind = ALLOC_NONE;
-    slot.kind = SLOT_STREAM;
-    slot.ready.store(1, std::memory_order_release);
-    slot.ready.notify_one();
-}
-
-static void build_small_message(ResultSlot& slot,
-                                HANDLE heap,
-                                const char* rel_path,
-                                size_t rel_len,
-                                const char* msg) {
-    size_t msg_len = std::strlen(msg);
-    size_t total = 9 + rel_len + 2 + msg_len;
-    AllocKind ak = ALLOC_HEAP;
-    char* out = payload_alloc_or_abort(heap, total, ak);
-
-    size_t pos = 0;
-    std::memcpy(out + pos, "## File: ", 9); pos += 9;
-    std::memcpy(out + pos, rel_path, rel_len); pos += rel_len;
-    std::memcpy(out + pos, "\n\n", 2); pos += 2;
-    std::memcpy(out + pos, msg, msg_len); pos += msg_len;
-
-    publish_buffer(slot, heap, out, pos, 0, ak);
-}
-
-static void build_binary_skip(ResultSlot& slot,
-                              HANDLE heap,
-                              const FileEntry& fe) {
-    char msg[128];
-    std::memcpy(msg, "_Binary file skipped (", 22);
-    auto r = std::to_chars(msg + 22, msg + 96, fe.size);
-    size_t digits = (r.ec == std::errc()) ? static_cast<size_t>(r.ptr - (msg + 22)) : 1;
-    if (r.ec != std::errc()) msg[22] = '0';
-    std::memcpy(msg + 22 + digits, " bytes)._\n\n", 11);
-    size_t msg_len = 22 + digits + 11;
-
-    size_t total = 9 + fe.rel_len + 2 + msg_len;
-    AllocKind ak = ALLOC_HEAP;
-    char* out = payload_alloc_or_abort(heap, total, ak);
-
-    size_t pos = 0;
-    std::memcpy(out + pos, "## File: ", 9); pos += 9;
-    std::memcpy(out + pos, fe.rel_path, fe.rel_len); pos += fe.rel_len;
-    std::memcpy(out + pos, "\n\n", 2); pos += 2;
-    std::memcpy(out + pos, msg, msg_len); pos += msg_len;
-
-    publish_buffer(slot, heap, out, pos, 0, ak);
-}
-
-// ================================================================
-// Processing
-// ================================================================
-
-static void process_file(const FileEntry& fe,
-                         Scratch& scratch,
-                         ResultSlot& slot,
-                         MemoryBudget& budget,
-                         HANDLE heap,
-                         size_t stream_large_threshold_bytes,
-                         size_t file_idx,
-                         const std::atomic<size_t>& head) {
-    if (fe.known_binary) {
-        build_binary_skip(slot, heap, fe);
-        return;
-    }
-
-    const char* lang = detect_lang_from_path(fe.rel_path, fe.rel_len);
-    size_t lang_len = std::strlen(lang);
-
-    if (fe.size == 0) {
-        size_t total = 9 + fe.rel_len + 2 + FENCE_LEN + lang_len + 1 + FENCE_LEN + 2;
-        budget.acquire(total, file_idx, head);
-        AllocKind ak = ALLOC_HEAP;
-        char* out = payload_alloc_or_abort(heap, total, ak);
-
-        size_t pos = append_file_prefix(out, fe, lang);
-        std::memcpy(out + pos, FENCE, FENCE_LEN); pos += FENCE_LEN;
-        std::memcpy(out + pos, "\n\n", 2); pos += 2;
-
-        publish_buffer(slot, heap, out, pos, total, ak);
-        return;
-    }
-
-    HANDLE h = nt_open_file_for_read(fe.parent, fe.name, fe.name_len, false);
-
-    if (h == INVALID_HANDLE_VALUE) {
-        build_small_message(slot, heap, fe.rel_path, fe.rel_len, "_Unable to read file._\n\n");
-        return;
-    }
-
-    size_t header_len = 9 + fe.rel_len + 2;
-    size_t open_len   = FENCE_LEN + lang_len + 1;
-    size_t close_len  = 1 + FENCE_LEN + 2;
-    size_t total      = header_len + open_len + static_cast<size_t>(fe.size) + close_len;
-
-    if (fe.size <= PROBE_BYTES) {
-        budget.acquire(total, file_idx, head);
-        AllocKind ak = ALLOC_HEAP;
-        char* out = payload_alloc_or_abort(heap, total, ak);
-
-        size_t pos = append_file_prefix(out, fe, lang);
-        if (!read_exact(h, out + pos, static_cast<size_t>(fe.size))) {
-            payload_free(heap, out, ak, total);
-            budget.release(total);
-            CloseHandle(h);
-            build_small_message(slot, heap, fe.rel_path, fe.rel_len, "_Unable to read file._\n\n");
-            return;
-        }
-
-        if (has_null_byte(out + pos, static_cast<size_t>(fe.size))) {
-            payload_free(heap, out, ak, total);
-            budget.release(total);
-            CloseHandle(h);
-            build_binary_skip(slot, heap, fe);
-            return;
-        }
-
-        pos += static_cast<size_t>(fe.size);
-        CloseHandle(h);
-
-        if (out[pos - 1] != '\n') out[pos++] = '\n';
-        std::memcpy(out + pos, FENCE, FENCE_LEN); pos += FENCE_LEN;
-        std::memcpy(out + pos, "\n\n", 2); pos += 2;
-
-        publish_buffer(slot, heap, out, pos, total, ak);
-        return;
-    }
-
-    char* probe_buf = scratch.ensure(PROBE_BYTES);
-    if (!read_exact(h, probe_buf, PROBE_BYTES)) {
-        CloseHandle(h);
-        build_small_message(slot, heap, fe.rel_path, fe.rel_len, "_Unable to read file._\n\n");
-        return;
-    }
-
-    if (has_null_byte(probe_buf, PROBE_BYTES)) {
-        CloseHandle(h);
-        build_binary_skip(slot, heap, fe);
-        return;
-    }
-
-    if (fe.size >= stream_large_threshold_bytes) {
-        CloseHandle(h);
-        publish_stream(slot);
-        return;
-    }
-
-    budget.acquire(total, file_idx, head);
-    AllocKind ak = ALLOC_HEAP;
-    char* out = payload_alloc_or_abort(heap, total, ak);
-
-    size_t pos = append_file_prefix(out, fe, lang);
-    std::memcpy(out + pos, probe_buf, PROBE_BYTES); pos += PROBE_BYTES;
-
-    size_t remaining = static_cast<size_t>(fe.size) - PROBE_BYTES;
-    if (remaining > 0) {
-        if (!read_exact(h, out + pos, remaining)) {
-            payload_free(heap, out, ak, total);
-            budget.release(total);
-            CloseHandle(h);
-            build_small_message(slot, heap, fe.rel_path, fe.rel_len, "_Unable to read file._\n\n");
-            return;
-        }
-        pos += remaining;
-    }
-
-    CloseHandle(h);
-
+static size_t finish_text(char* out, size_t pos) {
     if (out[pos - 1] != '\n') out[pos++] = '\n';
     std::memcpy(out + pos, FENCE, FENCE_LEN); pos += FENCE_LEN;
-    std::memcpy(out + pos, "\n\n", 2); pos += 2;
+    std::memcpy(out + pos, "\n\n", 2);
+    return pos + 2;
+}
 
-    publish_buffer(slot, heap, out, pos, total, ak);
+static size_t append_small_file(char* out, const FileEntry& fe) {
+    if (fe.known_binary) return append_placeholder(out, fe, SLOT_BINARY);
+    size_t prefix = append_file_prefix(out, fe, detect_lang_from_path(fe.rel_path, fe.rel_len));
+    if (!fe.size) return finish_text(out, prefix);
+
+    HANDLE h = nt_open_file_for_read(fe.parent, fe.name, fe.name_len, false);
+    if (h == INVALID_HANDLE_VALUE) return append_placeholder(out, fe, SLOT_UNREADABLE);
+
+    // Pull the ordinary source-file case in one call directly into the batch.
+    // A short first read still gets the same probe and truncation handling.
+    char* body = out + prefix;
+    DWORD want = static_cast<DWORD>(fe.size);
+    DWORD got = 0;
+    bool ok = ReadFile(h, body, want, &got, nullptr) != 0 && got != 0;
+    DWORD probe = std::min<DWORD>(want, static_cast<DWORD>(PROBE_BYTES));
+    if (ok && got < probe) {
+        ok = read_exact(h, body + got, probe - got);
+        got = probe;
+    }
+    bool binary = ok && has_null_byte(body, probe);
+    if (ok && !binary && got < want) ok = read_exact(h, body + got, want - got);
+    CloseHandle(h);
+    if (!ok || binary) return append_placeholder(out, fe, binary ? SLOT_BINARY : SLOT_UNREADABLE);
+    return finish_text(out, prefix + want);
+}
+
+static size_t fill_small_batch(char* out, const std::vector<FileEntry>& files,
+                               const WorkBatch& batch) {
+    size_t size = 0;
+    for (size_t i = batch.begin; i < batch.end; ++i)
+        size += append_small_file(out + size, files[i]);
+    return size;
+}
+
+static void process_batch(const std::vector<FileEntry>& files, const WorkBatch& batch,
+                          ResultSlot& slot, HANDLE heap, char* probe) {
+    slot.heap = heap;
+    if (!batch.large) {
+        slot.data = payload_alloc_or_abort(heap, batch.capacity, slot.alloc_kind);
+        slot.size = fill_small_batch(slot.data, files, batch);
+        slot.publish(SLOT_BUFFER);
+        return;
+    }
+
+    const FileEntry& fe = files[batch.begin];
+    HANDLE h = nt_open_file_for_read(fe.parent, fe.name, fe.name_len, false);
+    if (h == INVALID_HANDLE_VALUE) {
+        slot.publish(SLOT_UNREADABLE);
+        return;
+    }
+
+    SlotKind kind;
+    if (!read_exact(h, probe, PROBE_BYTES)) {
+        kind = SLOT_UNREADABLE;
+    } else if (has_null_byte(probe, PROBE_BYTES)) {
+        kind = SLOT_BINARY;
+    } else if (!batch.capacity) {
+        kind = SLOT_STREAM;
+    } else {
+        slot.data = payload_alloc_or_abort(heap, batch.capacity, slot.alloc_kind);
+        const char* lang = detect_lang_from_path(fe.rel_path, fe.rel_len);
+        size_t prefix = append_file_prefix(slot.data, fe, lang);
+        std::memcpy(slot.data + prefix, probe, PROBE_BYTES);
+        if (read_exact(h, slot.data + prefix + PROBE_BYTES,
+                       static_cast<size_t>(fe.size) - PROBE_BYTES)) {
+            slot.size = finish_text(slot.data, prefix + static_cast<size_t>(fe.size));
+            kind = SLOT_BUFFER;
+        } else {
+            payload_free(heap, slot.data, slot.alloc_kind, batch.capacity);
+            slot.data = nullptr;
+            kind = SLOT_UNREADABLE;
+        }
+    }
+    CloseHandle(h);
+    slot.publish(kind);
 }
 
 // ================================================================
@@ -1687,181 +1629,123 @@ int wmain(int argc, wchar_t* argv[]) {
     QueryPerformanceCounter(&p2);
 
     const size_t nfiles = files.size();
-    std::vector<ResultSlot> slots(nfiles);
+    size_t io_batches = 0;
+    auto batches = make_batches(files, stream_large_mb * 1024ull * 1024ull, io_batches);
+    std::vector<ResultSlot> slots(batches.size());
+    BatchQueue queue(batches, inflight_limit_mb * 1024ull * 1024ull);
+    const bool inline_worker = io_batches == 1;
+    size_t worker_count = inline_worker ? 0 : std::min<size_t>(proc_threads, io_batches);
 
-    alignas(64) std::atomic<size_t> next_index{0};
-    alignas(64) std::atomic<size_t> write_index{0};
-
-    const size_t max_ahead = std::max<size_t>(proc_threads * WORK_CHUNK * 8, 512);
-    MemoryBudget budget(inflight_limit_mb * 1024ull * 1024ull);
-
-    std::vector<HANDLE> proc_heaps(proc_threads);
-    for (unsigned i = 0; i < proc_threads; ++i) {
-        proc_heaps[i] = create_private_lfh_heap();
-        if (!proc_heaps[i]) {
+    std::vector<HANDLE> heaps(worker_count);
+    for (HANDLE& heap : heaps) {
+        heap = create_private_lfh_heap();
+        if (!heap) {
             std::fputs("Error: HeapCreate failed.\n", stderr);
             CloseHandle(hOut);
             return 1;
         }
     }
 
-    std::thread writer([&] {
-        HANDLE writer_heap = create_private_lfh_heap();
-        if (!writer_heap) std::abort();
-
-        char* write_buf = heap_alloc_or_abort(writer_heap, WRITE_BUFFER_LIMIT);
-        char* stream_buf = static_cast<char*>(VirtualAlloc(nullptr, 2 * STREAM_IO_CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        if (!stream_buf) std::abort();
-        HANDLE stream_ev_a = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        HANDLE stream_ev_b = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!stream_ev_a || !stream_ev_b) std::abort();
-
-        size_t write_pos = 0;
-
-        auto flush = [&]() {
-            if (write_pos > 0) {
-                if (!write_all(hOut, write_buf, write_pos)) {
-                    std::fputs("Error: failed to write output.\n", stderr);
-                    std::abort();
-                }
-                write_pos = 0;
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count);
+    for (HANDLE heap : heaps) {
+        workers.emplace_back([&, heap] {
+            char probe[PROBE_BYTES];
+            for (;;) {
+                size_t i = queue.claim();
+                if (i == batches.size()) return;
+                process_batch(files, batches[i], slots[i], heap, probe);
             }
-        };
+        });
+    }
 
-        size_t i = 0;
-        while (i < nfiles) {
-            int spin = 0;
-            while (slots[i].ready.load(std::memory_order_acquire) == 0) {
-                if (spin < HOT_SPIN_LIMIT) {
-                    _mm_pause();
-                    ++spin;
-                } else {
-                    slots[i].ready.wait(0, std::memory_order_acquire);
-                    spin = 0;
-                }
-            }
+    // The caller drains the ordered results. Most runs never allocate the
+    // two streaming buffers or open the overlapped I/O events.
+    HANDLE writer_heap = GetProcessHeap();
+    size_t write_cap = WRITE_BUFFER_LIMIT;
+    if (batches.size() == 1 && !batches[0].large)
+        write_cap = std::min(write_cap, batches[0].capacity);
+    char* write_buf = nullptr;
+    size_t write_pos = 0;
+    char* stream_buf = nullptr;
+    HANDLE stream_ev_a = nullptr, stream_ev_b = nullptr;
+    char inline_probe[PROBE_BYTES];
 
-            size_t run_begin = i;
-            do {
-                ResultSlot& s = slots[i];
+    auto write_output = [&](const char* bytes, size_t size) {
+        if (!write_all(hOut, bytes, size)) {
+            std::fputs("Error: failed to write output.\n", stderr);
+            std::abort();
+        }
+    };
+    auto flush = [&] {
+        if (write_pos) write_output(write_buf, write_pos);
+        write_pos = 0;
+    };
+    auto reserve_output = [&](size_t bytes) {
+        if (bytes > write_cap - write_pos) flush();
+        if (!write_buf) write_buf = heap_alloc_or_abort(writer_heap, write_cap);
+        return write_buf + write_pos;
+    };
 
-                if (s.kind == SLOT_BUFFER) {
-                    if (s.data && s.size > 0) {
-                        if (s.size <= SMALL_WRITE_COALESCE_LIMIT) {
-                            if (write_pos + s.size > WRITE_BUFFER_LIMIT)
-                                flush();
-
-                            if (s.size <= WRITE_BUFFER_LIMIT) {
-                                std::memcpy(write_buf + write_pos, s.data, s.size);
-                                write_pos += s.size;
-                            } else {
-                                flush();
-                                if (!write_all(hOut, s.data, s.size)) {
-                                    std::fputs("Error: failed to write file content.\n", stderr);
-                                    std::abort();
-                                }
-                            }
-                        } else {
-                            flush();
-                            if (!write_all(hOut, s.data, s.size)) {
-                                std::fputs("Error: failed to write file content.\n", stderr);
-                                std::abort();
-                            }
-                        }
-
-                        payload_free(s.heap, s.data, static_cast<AllocKind>(s.alloc_kind), s.budget);
-                        if (s.budget) budget.release(s.budget);
-                    }
-                } else if (s.kind == SLOT_STREAM) {
-                    flush();
-                    if (!write_streamed_file(hOut, files[i],
-                                             stream_buf, stream_buf + STREAM_IO_CHUNK, STREAM_IO_CHUNK,
-                                             stream_ev_a, stream_ev_b)) {
-                        std::fputs("Error: failed to stream large file.\n", stderr);
-                        std::abort();
-                    }
-                }
-
-                s.data = nullptr;
-                s.size = 0;
-                s.budget = 0;
-                s.heap = nullptr;
-                s.alloc_kind = ALLOC_NONE;
-                s.kind = SLOT_EMPTY;
-
-                ++i;
-                write_index.store(i, std::memory_order_release);
-
-            } while (i < nfiles && slots[i].ready.load(std::memory_order_acquire) != 0);
-
-            size_t advanced = i - run_begin;
-            if (advanced >= WORK_CHUNK * 2) write_index.notify_all();
-            else if (advanced)             write_index.notify_one();
-            budget.poke(); // head-of-line advanced: let budget waiters re-check bypass
+    for (size_t i = 0; i < batches.size(); ++i) {
+        const WorkBatch& batch = batches[i];
+        if (batch.metadata_only || (inline_worker && !batch.large && batch.capacity <= write_cap)) {
+            char* dest = reserve_output(batch.capacity);
+            write_pos += fill_small_batch(dest, files, batch);
+            continue;
         }
 
-        flush();
+        ResultSlot& slot = slots[i];
+        if (inline_worker) process_batch(files, batch, slot, writer_heap, inline_probe);
+        slot.state.wait(SLOT_PENDING, std::memory_order_acquire);
+        SlotKind kind = static_cast<SlotKind>(slot.state.load(std::memory_order_acquire));
+        const FileEntry& first = files[batch.begin];
+        if (kind == SLOT_BUFFER) {
+            if (slot.size <= SMALL_WRITE_COALESCE_LIMIT && slot.size <= write_cap) {
+                char* dest = reserve_output(slot.size);
+                std::memcpy(dest, slot.data, slot.size);
+                write_pos += slot.size;
+            } else {
+                flush();
+                write_output(slot.data, slot.size);
+            }
+            payload_free(slot.heap, slot.data, slot.alloc_kind, batch.capacity);
+        } else if (kind == SLOT_STREAM) {
+            flush();
+            if (!stream_buf) {
+                stream_buf = static_cast<char*>(VirtualAlloc(nullptr, 2 * STREAM_IO_CHUNK,
+                                                            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                stream_ev_a = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                stream_ev_b = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (!stream_buf || !stream_ev_a || !stream_ev_b) std::abort();
+            }
+            if (!write_streamed_file(hOut, first, stream_buf, stream_buf + STREAM_IO_CHUNK,
+                                     STREAM_IO_CHUNK, stream_ev_a, stream_ev_b)) {
+                std::fputs("Error: failed to stream large file.\n", stderr);
+                std::abort();
+            }
+        } else {
+            // Header, path, binary marker, 20 size digits, and its suffix.
+            size_t cap = 11ull + first.rel_len + sizeof("_Binary file skipped ( bytes)._\n\n") - 1 + 20;
+            if (cap <= write_cap) {
+                char* dest = reserve_output(cap);
+                write_pos += append_placeholder(dest, first, kind);
+            } else {
+                flush();
+                std::vector<char> message(cap);
+                write_output(message.data(), append_placeholder(message.data(), first, kind));
+            }
+        }
+        if (!inline_worker) queue.release(batch.capacity);
+    }
+    flush();
+    for (auto& worker : workers) worker.join();
+    if (stream_buf) {
         CloseHandle(stream_ev_a);
         CloseHandle(stream_ev_b);
         VirtualFree(stream_buf, 0, MEM_RELEASE);
-        heap_free(writer_heap, write_buf);
-        HeapDestroy(writer_heap);
-    });
-
-    auto claim_chunk = [&]() -> std::pair<size_t, size_t> {
-        int spin = 0;
-        for (;;) {
-            size_t ni = next_index.load(std::memory_order_relaxed);
-            if (ni >= nfiles) return { nfiles, nfiles };
-
-            size_t wi = write_index.load(std::memory_order_acquire);
-            size_t allowed = std::min(nfiles, wi + max_ahead);
-
-            if (ni < allowed) {
-                size_t end = std::min(nfiles, std::min(ni + WORK_CHUNK, allowed));
-                if (next_index.compare_exchange_weak(
-                        ni, end,
-                        std::memory_order_acq_rel,
-                        std::memory_order_relaxed)) {
-                    return { ni, end };
-                }
-                spin = 0;
-                continue;
-            }
-
-            if (spin < HOT_SPIN_LIMIT) {
-                _mm_pause();
-                ++spin;
-            } else {
-                write_index.wait(wi, std::memory_order_relaxed);
-                spin = 0;
-            }
-        }
-    };
-
-    const size_t stream_large_threshold_bytes = stream_large_mb * 1024ull * 1024ull;
-
-    {
-        std::vector<std::thread> workers;
-        workers.reserve(proc_threads);
-        for (unsigned tid = 0; tid < proc_threads; ++tid) {
-            workers.emplace_back([&, tid]() {
-                HANDLE local_heap = proc_heaps[tid];
-                Scratch scratch(local_heap);
-
-                for (;;) {
-                    auto [base, end] = claim_chunk();
-                    if (base >= end) break;
-                    for (size_t i = base; i < end; ++i)
-                        process_file(files[i], scratch, slots[i], budget, local_heap,
-                                     stream_large_threshold_bytes, i, write_index);
-                }
-            });
-        }
-        for (auto& t : workers) t.join();
     }
-
-    writer.join();
+    heap_free(writer_heap, write_buf);
     CloseHandle(hOut);
 
     if (profile) {
