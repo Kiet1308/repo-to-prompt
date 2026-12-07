@@ -264,6 +264,25 @@ def run(exe, base, count, include_scan, with_watch, stack):
         times = timings[key]
         print(f"{key}: median={median(times):.3f} ms min={min(times):.3f} ms "
               f"max={max(times):.3f} ms speedup={median(timings['full']) / median(times):.2f}x")
+    if with_watch:
+        close_to_publish, reference_times = [], []
+        for i in range(count):
+            name = names[i % 4]
+            with (root / name).open("ab") as source:
+                source.write(b"y")
+            started = time.perf_counter_ns()
+            changed = watcher.read_changed(root, watched)
+            assert changed == [name]
+            pack.export(edits["watch"], changed, paths["watch"])
+            close_to_publish.append(milliseconds(started))
+            started = time.perf_counter_ns()
+            full_render(paths["full"])
+            reference_times.append(milliseconds(started))
+            assert digest(paths["full"]) == digest(paths["watch"])
+        watch_ms, ref_ms = median(close_to_publish), median(reference_times)
+        print(f"Immediately after source close -> notification and full file published: "
+              f"{watch_ms:.3f} ms; reference full export {ref_ms:.3f} ms; {ref_ms/watch_ms:.2f}x; "
+              f"all {count} additional output hashes matched.")
     print(f"Output SHA-256 matched on all {count + warmups} edits after header timestamp normalization.")
 
 

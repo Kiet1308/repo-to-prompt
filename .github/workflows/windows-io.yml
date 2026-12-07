@@ -33,6 +33,7 @@ jobs:
             g++ "${flags[@]}" "$path" -o "${path%.cpp}.exe" -static -s -lntdll -lshell32
           done
           g++ "${flags[@]}" experiments/pack.cpp -o trials/pack.exe -municode -static-libgcc -static-libstdc++ -lgit2 -lntdll -lshell32
+          g++ "${flags[@]}" experiments/pool.cpp -o trials/pool.exe -municode -static -s -lntdll -lshell32
           cygpath -aw /ucrt64/bin >> "$GITHUB_PATH"
       - name: Arbitrary working tree with and without read-ahead
         shell: pwsh
@@ -49,3 +50,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: python experiments/live_probe.py main.exe --edits 24 --with-scan --watch
+      - name: First full scan of a worktree by a prestarted worker
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: python experiments/pool_test.py trials/pool.exe
