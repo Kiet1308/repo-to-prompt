@@ -1,11 +1,14 @@
 """Drive the actual watch CLI on a new Windows working tree and verify each published file."""
 
+import ctypes
+from ctypes import wintypes
 import hashlib
 from pathlib import Path
 import queue
 from statistics import median
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,6 +27,31 @@ def digest(path):
         for block in iter(lambda: f.read(1024 * 1024), b""):
             h.update(block)
     return h.digest()
+
+
+def read_dacl(path):
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    get = api.GetFileSecurityW
+    get.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                    ctypes.POINTER(wintypes.DWORD)]
+    get.restype = wintypes.BOOL
+    control_of = api.GetSecurityDescriptorControl
+    control_of.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)]
+    control_of.restype = wintypes.BOOL
+    needed = wintypes.DWORD()
+    get(str(path), 4, None, 0, ctypes.byref(needed))  # DACL_SECURITY_INFORMATION
+    descriptor = ctypes.create_string_buffer(needed.value)
+    if not get(str(path), 4, descriptor, len(descriptor), ctypes.byref(needed)):
+        raise OSError(f"GetFileSecurityW({path}) failed: {ctypes.WinError(ctypes.get_last_error())}")
+    control, revision = wintypes.WORD(), wintypes.DWORD()
+    if not control_of(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+        raise OSError(f"GetSecurityDescriptorControl({path}) failed: {ctypes.WinError(ctypes.get_last_error())}")
+    # GetFileSecurityW returns a self-relative descriptor; hash its DACL independently of offsets.
+    offset = struct.unpack_from("<I", descriptor, 16)[0]
+    if not control.value & 0x0004 or not offset:
+        raise ValueError(f"Missing destination DACL on {path}, control=0x{control.value:04x}")
+    size = struct.unpack_from("<H", descriptor, offset + 2)[0]
+    return bool(control.value & 0x1000), hashlib.sha256(descriptor[offset:offset + size]).hexdigest()
 
 
 def verify(binary, script, root, work, large=False):
@@ -99,14 +127,15 @@ def verify(binary, script, root, work, large=False):
                 handle.write(b"metadata test")
 
         if not large:
-            subprocess.run(["icacls", output, "/inheritance:d"], check=True, capture_output=True)
+            subprocess.run(["icacls", output, "/inheritance:d"], check=True)
+            before = read_dacl(output)
+            if not before[0]:
+                raise AssertionError(f"Could not establish protected DACL on {output}: {before}")
             check_change(edit_with_metadata)
-            acl = subprocess.run(
-                ["powershell", "-NoProfile", "-Command",
-                 "(Get-Acl -LiteralPath $env:R2P_ACL_FIXTURE).AreAccessRulesProtected"],
-                env={**os.environ, "R2P_ACL_FIXTURE": str(output)}, check=True, capture_output=True)
-            if acl.stdout.strip().lower() != b"true":
-                raise AssertionError("A protected destination DACL became inherited")
+            after = read_dacl(output)
+            if after != before:
+                raise AssertionError(f"DACL changed on {output}: before={before}, after={after}")
+            print(f"Protected DACL and its SHA-256 matched before and after publication: {after[1]}", flush=True)
 
         stream = Path(str(output) + ":r2p-test")
         stream.write_bytes(b"metadata")
