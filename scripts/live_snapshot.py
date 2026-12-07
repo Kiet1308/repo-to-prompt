@@ -13,6 +13,11 @@ the intended input. Notifications for writes through outside hard-link aliases,
 transient sharing violations, network filesystems, and changes concurrent with
 scanning do not provide point-in-time consistency. An existing hard-linked or
 reparse-point output is rejected. Restart to explicitly rescan.
+
+The watcher can use fast atomic rename for a new plain output it creates.
+It assumes exclusive ownership: do not change the output or its metadata during
+publication. Pre-create the destination to use Windows metadata-preserving
+replacement throughout. Set R2P_LIVE_PROFILE=1 to trace publication mode.
 """
 
 import argparse
@@ -29,6 +34,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -63,6 +69,8 @@ def windows_api():
     d, h, p, b = wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p, wintypes.BOOL
     specs = {
         "CreateFileW": (h, [wintypes.LPCWSTR, d, d, p, d, d, h]),
+        "GetFileInformationByHandleEx": (b, [h, ctypes.c_int, p, d]),
+        "SetFileTime": (b, [h, p, p, p]),
         "ReplaceFileW": (b, [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, d, p, p]),
         "CreateEventW": (h, [p, b, b, wintypes.LPCWSTR]),
         "ReadDirectoryChangesW": (b, [h, p, d, b, d, ctypes.POINTER(d), ctypes.POINTER(Overlapped), p]),
@@ -252,7 +260,7 @@ class Pack:
     def commit(self, edits):
         self.edits = edits
 
-    def stage(self, root, names, tmp, published, expected):
+    def stage(self, root, names, tmp, published, expected, reserved=False):
         if len(names) > 512:
             raise Rescan
         edits = self.edits.copy()
@@ -276,7 +284,7 @@ class Pack:
         if not changed:
             return None
         lo, hi = self.stamp
-        with tmp.open("xb") as f:
+        with tmp.open("r+b" if reserved else "xb") as f:
             f.write(self.raw[:lo])
             f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S").encode("ascii"))
             pos = hi
@@ -306,7 +314,7 @@ class DiskPack:
     def __init__(self, stamp, entries):
         self.stamp, self.entries = stamp, entries
 
-    def stage(self, root, names, tmp, published, expected):
+    def stage(self, root, names, tmp, published, expected, reserved=False):
         if len(names) > 512:
             raise Rescan
         replacements = {}
@@ -331,7 +339,7 @@ class DiskPack:
                 return None
 
             buf = memoryview(bytearray(2 * 1024**2))
-            with tmp.open("xb") as out:
+            with tmp.open("r+b" if reserved else "xb") as out:
                 original.seek(0)
                 copy_to(original, out, self.stamp[0], buf)
                 out.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S").encode("ascii"))
@@ -401,6 +409,77 @@ def adjacent_temp(parent):
         path.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class FileMetadata:
+    identity: bytes
+    size: int
+    created: int
+    written: int
+    changed: int
+    attributes: int
+    security: bytes
+
+
+@lru_cache(maxsize=1)
+def kernel_object_security():
+    fn = ctypes.WinDLL("advapi32", use_last_error=True).GetKernelObjectSecurity
+    fn.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                   ctypes.POINTER(wintypes.DWORD)]
+    fn.restype = wintypes.BOOL
+    return fn
+
+
+def plain_metadata(path, set_creation=None):
+    """Return a comparable record only for a single-link file with one unnamed stream."""
+    if os.name != "nt":
+        return None
+    k = windows_api()
+    # READ_CONTROL, FILE_READ_ATTRIBUTES; open the actual entry, including a reparse point.
+    access = 0x20080 | (0x100 if set_creation is not None else 0)
+    h = k.CreateFileW(str(path), access, 7, None, 3, 0x00200000, None)
+    if h == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        if set_creation is not None:
+            created = ctypes.c_int64(set_creation)
+            if not k.SetFileTime(h, ctypes.byref(created), None, None):
+                return None
+        buf = ctypes.create_string_buffer(4096)
+
+        def info(cls, size):
+            return k.GetFileInformationByHandleEx(h, cls, buf, size)
+
+        if not info(0, 40):                        # FILE_BASIC_INFO
+            return None
+        created, _, written, changed, attrs = struct.unpack_from("<qqqqI", buf)
+        if not created or not changed or attrs not in (0x20, 0x80):
+            return None
+        if not info(1, 24):                        # FILE_STANDARD_INFO
+            return None
+        _, size, links, deleting, is_dir = struct.unpack_from("<qqIBB", buf)
+        if links != 1 or deleting or is_dir:
+            return None
+        if not info(18, 24):                       # FILE_ID_INFO
+            return None
+        identity = buf[:24]
+        if not any(identity[8:]):
+            return None
+        if not info(7, len(buf)):                  # FILE_STREAM_INFO
+            return None
+        nxt, length = struct.unpack_from("<II", buf)
+        if nxt or length != 14 or buf[24:38] != "::$DATA".encode("utf-16-le"):
+            return None
+        needed = wintypes.DWORD()
+        # Owner, group, DACL and mandatory integrity label; fail closed on unavailable data.
+        if not kernel_object_security()(h, 0x17, buf, len(buf), ctypes.byref(needed)):
+            return None
+        if not 20 <= needed.value <= len(buf):
+            return None
+        return FileMetadata(identity, size, created, written, changed, attrs, buf[:needed.value])
+    finally:
+        k.CloseHandle(h)
+
+
 def publish_file(tmp, output):
     # A reader may briefly hold a Windows handle without delete sharing.
     deadline = time.monotonic() + 1
@@ -415,6 +494,7 @@ def publish_file(tmp, output):
                 # This new file inherits its security descriptor from the destination directory.
                 # Rename fails if another writer created the target after our existence check.
                 os.rename(tmp, output)
+                return True
             else:
                 # The prior output disappeared during an update. Recreate it with the
                 # destination's inherited security, not the private staging directory's.
@@ -423,7 +503,7 @@ def publish_file(tmp, output):
                         shutil.copyfileobj(src, dst, 1024**2)
                     publish_file(fresh, output)
                 tmp.unlink()
-            return
+            return False
         except FileNotFoundError:
             if output.exists() or not tmp.exists() or time.monotonic() >= deadline:
                 raise
@@ -443,6 +523,54 @@ class Snapshot:
         self.pack = None
         self.ready = False
         self.published = None
+        self.managed = None
+        self.profile = bool(os.environ.get("R2P_LIVE_PROFILE"))
+
+    def remember(self, metadata):
+        if self.profile and (self.managed is None) != (metadata is None):
+            print("[live] publication=" + ("managed" if metadata else "strict"), file=sys.stderr, flush=True)
+        self.managed = metadata
+
+    def output_stage(self, scratch, stack, initial=False):
+        if self.managed is not None:
+            if plain_metadata(self.output) == self.managed:
+                tmp = stack.enter_context(adjacent_temp(self.output.parent))
+                fresh = plain_metadata(tmp, set_creation=self.managed.created)
+                if (fresh is not None and fresh.security == self.managed.security and
+                        fresh.attributes == self.managed.attributes):
+                    return tmp, True
+            self.remember(None)
+        if initial and not self.output.exists():
+            return stack.enter_context(adjacent_temp(self.output.parent)), False
+        return scratch / "snapshot.tmp", False
+
+    def publish(self, tmp, managed, initial):
+        # Every lookup failure takes the preserving path. A pre-existing target
+        # stays there for this watcher session, even if it appears plain.
+        if managed:
+            target = plain_metadata(self.output)
+            fresh = plain_metadata(tmp)
+            if (target == self.managed and target is not None and fresh is not None and
+                    target.security == fresh.security and target.attributes == fresh.attributes and
+                    target.created == fresh.created):
+                try:
+                    os.replace(tmp, self.output)
+                except PermissionError:
+                    pass  # share retry and metadata merge via ReplaceFileW
+                else:
+                    current = plain_metadata(self.output)
+                    self.remember(current if current and current.identity == fresh.identity and
+                                  current.security == fresh.security and current.size == fresh.size and
+                                  current.created == fresh.created and current.attributes == fresh.attributes else None)
+                    return
+            self.remember(None)
+        initial_plain = plain_metadata(tmp) if initial else None
+        created = publish_file(tmp, self.output)
+        if initial and created and initial_plain:
+            current = plain_metadata(self.output)
+            if (current and current.identity == initial_plain.identity and
+                    current.security == initial_plain.security and current.attributes == initial_plain.attributes):
+                self.remember(current)
 
     @contextmanager
     def stage_directory(self):
@@ -462,8 +590,8 @@ class Snapshot:
     def rebuild(self):
         check_output(self.output)
         with self.stage_directory() as scratch, ExitStack() as stack:
-            tmp = (scratch / "snapshot.tmp" if self.output.exists()
-                   else stack.enter_context(adjacent_temp(self.output.parent)))
+            initial = not self.ready and not self.output.exists()
+            tmp, managed = self.output_stage(scratch, stack, initial=not self.output.exists())
             layout = scratch / "layout.bin"
             env = {**os.environ, "R2P_LAYOUT_PATH": str(layout)}
             subprocess.run([self.exe, "-r", self.root, "-o", tmp], env=env,
@@ -475,7 +603,7 @@ class Snapshot:
             check_output(self.output)
             publish = not self.ready or not self.output.exists() or not same_snapshot(tmp, self.output)
             if publish:
-                publish_file(tmp, self.output)
+                self.publish(tmp, managed, initial)
             else:
                 tmp.unlink()
             self.pack = pack
@@ -489,10 +617,10 @@ class Snapshot:
                 signature(self.output.stat()) != self.published):
             return self.rebuild()
         try:
-            with self.stage_directory() as scratch:
-                tmp = scratch / "snapshot.tmp"
+            with self.stage_directory() as scratch, ExitStack() as stack:
+                tmp, managed = self.output_stage(scratch, stack)
                 try:
-                    edits = self.pack.stage(self.root, names, tmp, self.output, self.published)
+                    edits = self.pack.stage(self.root, names, tmp, self.output, self.published, managed)
                 except FileNotFoundError as exc:
                     raise Rescan from exc
                 if edits is None:
@@ -500,7 +628,7 @@ class Snapshot:
                 check_output(self.output)
                 if not self.output.exists() or signature(self.output.stat()) != self.published:
                     raise Rescan
-                publish_file(tmp, self.output)
+                self.publish(tmp, managed, False)
                 self.published = signature(self.output.stat())
                 self.pack.commit(edits)
                 return True

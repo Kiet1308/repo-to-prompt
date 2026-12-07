@@ -32,7 +32,8 @@ def verify(binary, script, root, work, large=False):
     lines = queue.Queue()
     start = time.perf_counter_ns()
     process = subprocess.Popen([sys.executable, "-u", str(script), str(binary), "--root", str(root), "--output", str(output)],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                         env={**os.environ, "R2P_LIVE_PROFILE": "1"})
 
     def drain():
         for line in process.stdout:
@@ -90,14 +91,28 @@ def verify(binary, script, root, work, large=False):
         baseline_ms, live_ms = median(references), median(samples)
         print(f"Working watch CLI: source closed -> full snapshot published {live_ms:.3f} ms; full CLI {baseline_ms:.3f} ms; "
               f"{baseline_ms / live_ms:.2f}x; {len(samples)} measured, {output.stat().st_size:,} output bytes", flush=True)
-        # Exercise custom NTFS metadata separately from ordinary-output timings.
-        stream = Path(str(output) + ":r2p-test")
-        stream.write_bytes(b"metadata")
+        # Check ACL-only and alternate-stream changes outside timed samples.
         source = root / "pkg00" / "file0000.cpp"
-        def edit_with_stream():
+
+        def edit_with_metadata():
             with source.open("ab") as handle:
                 handle.write(b"metadata test")
-        check_change(edit_with_stream)
+
+        if not large:
+            subprocess.run(["icacls", output, "/inheritance:d"], check=True, capture_output=True)
+            check_change(edit_with_metadata)
+            acl = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-Acl -LiteralPath $env:R2P_ACL_FIXTURE).AreAccessRulesProtected"],
+                env={**os.environ, "R2P_ACL_FIXTURE": str(output)}, check=True, capture_output=True)
+            if acl.stdout.strip().lower() != b"true":
+                raise AssertionError("A protected destination DACL became inherited")
+
+        stream = Path(str(output) + ":r2p-test")
+        stream.write_bytes(b"metadata")
+        strict_ms, reference_ms = check_change(edit_with_metadata)
+        print(f"One update with an NTFS alternate stream: {strict_ms:.3f} ms "
+              f"(one-shot {reference_ms:.3f} ms); metadata retained.", flush=True)
         assert stream.read_bytes() == b"metadata", "destination stream was lost on replacement"
         if large:
             return

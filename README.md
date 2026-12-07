@@ -142,6 +142,8 @@ To keep one local worktree exported while editing, run:
 py live_snapshot.py .\r2p.exe --root D:\Code\my-project --output D:\Exports\my-project.md
 ```
 
+Choose a new output filename for the fastest publication. The watcher manages that generated file, and multiple readers may open it. A file that already exists when the watcher starts uses Windows metadata-preserving replacement. Keep other writers away from the output and its security settings during publication.
+
 The destination folder must exist outside the watched tree. `READY` means the first full Markdown file has been published. `UPDATED` means a replacement is available. Press Ctrl+C to stop. The watcher indexes the exact byte ranges written by the native renderer and reuses unchanged sections. Structural or security changes and notification overflow trigger a fresh native scan. Writes through an outside hard-link alias and changes to sharing locks may require an explicit restart to refresh.
 
 To keep a worker ready for independent, full scans of different folders, run:
